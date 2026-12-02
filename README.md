@@ -91,4 +91,4 @@ python -m geothink_phase1.pocket.cli deploy --candidate /tmp/pocket-train/mnn --
 python -m geothink_phase1.pocket.cli rollback
 ```
 
-微调依赖在 `requirements-train.txt`，不是对话运行所必需的。可训练权重来自 https://huggingface.co/taobao-mnn/MNN-Pocket-0.3B 。`models/MNN-Pocket-0.3B-MNN/` 里的 INT4 包只用于在线推理，不能改名当成训练结果。导出需要 MNN 的 `llmexport.py`，用 `GEOTHINK_MNN_EXPORT` 指向它。
+微调依赖在 `requirements-train.txt`，不是对话运行所必需的。可训练权重来自 https://huggingface.co/taobao-mnn/MNN-Pocket-0.3B 。`models/MNN-Pocket-0.3B-MNN/` 里的 INT4 包只用于在线推理，不能改名当成训练结果。导出需要 MNN 自带的 `llmexport.py`，用环境变量 `GEOTHINK_MNN_EXPORT` 指向它，不要把整棵 MNN 树放进本仓库。训练会经 `geothink_phase1.pocket.llmexport_guard` 调用它，并传入 `--dst_path`（写到本次输出目录，而不是 llmexport 默认的 `./model`）以及 `train_config.json` 的 `export_args`。默认带 `--disable_transformer_c4`，避免 pymnn 3.6.2 在 RoPE 上拒绝 C4 图。`removeDupOps` 若把 `llm.mnn.weight` 截短，会退回这一步之前的图和权重。权重不完整，或试加载失败（包括被信号杀掉），不会留下 `mnn/`，也不记录 `weights_produced`。

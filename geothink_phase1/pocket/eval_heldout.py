@@ -225,32 +225,42 @@ def evaluate_sample_file(path: Path, live: Runner, candidate: Runner) -> dict[st
     return evaluate_runners(live, candidate, examples_from_samples(rows))
 
 
+def _model_unavailable(detail: dict[str, str]) -> dict[str, Any]:
+    return {
+        "produced_by_eval": False,
+        "held_out": False,
+        "reason": "model_unavailable",
+        "detail": detail,
+        "sample_counts": {"held_out": 0, "by_metric": {name: 0 for name in METRICS}},
+        "before": None,
+        "after": None,
+        "metrics": {},
+        "ship": False,
+    }
+
+
 def evaluate_loaded_models(live_dir: Path | None, candidate_dir: Path) -> dict[str, Any]:
-    """用本项目的 MNN 会话评测。权重或运行时不可用时不编造分数。"""
-    from .mnn_backend import active_weights_path, trial_infer
+    """用本项目的 MNN 会话评测。权重或运行时不可用时不编造分数。
+
+    试加载在子进程里进行。目录不完整或运行时收到 SIGSEGV 时写“模型不可用”，
+    不把进程一起打崩，也不填 before/after。
+    """
+    from .mnn_backend import active_weights_path, probe_package
 
     live_path = Path(live_dir) if live_dir is not None else active_weights_path()
-    probe = trial_infer(candidate_dir, prompt="1+1=")
-    live_probe = trial_infer(live_path, prompt="1+1=")
-    if not probe.get("ok") or not live_probe.get("ok"):
-        return {
-            "produced_by_eval": False,
-            "held_out": False,
-            "reason": "model_unavailable",
-            "detail": {
-                "candidate": probe.get("reason") or "",
-                "live": live_probe.get("reason") or "",
-            },
-            "sample_counts": {"held_out": 0, "by_metric": {name: 0 for name in METRICS}},
-            "before": None,
-            "after": None,
-            "metrics": {},
-            "ship": False,
-        }
+    probe = probe_package(candidate_dir, prompt="1+1=")
+    if not probe.get("ok"):
+        return _model_unavailable({"candidate": str(probe.get("reason") or ""), "live": ""})
+    live_probe = probe_package(live_path, prompt="1+1=")
+    if not live_probe.get("ok"):
+        return _model_unavailable({"candidate": "", "live": str(live_probe.get("reason") or "")})
 
     def _runner(path: Path) -> Runner:
         def _run(example: dict[str, Any]) -> Any:
-            result = trial_infer(path, prompt=str(example.get("prompt") or ""))
+            result = probe_package(path, prompt=str(example.get("prompt") or ""))
+            reason = str(result.get("reason") or "")
+            if reason.startswith("native_crash"):
+                raise RuntimeError(reason)
             return result.get("output") or ""
 
         return _run
@@ -261,4 +271,10 @@ def evaluate_loaded_models(live_dir: Path | None, candidate_dir: Path) -> dict[s
     from .learning import load_jsonl
 
     rows = load_jsonl(sample_file) if sample_file.is_file() else []
-    return evaluate_runners(_runner(live_path), _runner(Path(candidate_dir)), examples_from_samples(rows))
+    try:
+        return evaluate_runners(_runner(live_path), _runner(Path(candidate_dir)), examples_from_samples(rows))
+    except RuntimeError as exc:
+        message = str(exc)
+        if message.startswith("native_crash"):
+            return _model_unavailable({"candidate": message, "live": ""})
+        raise

@@ -1,7 +1,8 @@
 """把已核对样本做成一版可恢复的训练任务，并在依赖齐备时真正微调、导出。
 
 在线对话不调用这里。INT4 推理包不能改名冒充训练产物。
-导出成功才记录 weights_produced；那不等于权重要上线。
+只有导出目录里的图、权重和分词器都在，并且试加载成功，才记录 weights_produced。
+那不等于权重要上线。不完整或加载失败的目录不会留在输出的 mnn/ 下。
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,6 +35,10 @@ EXPECTED_ARCHITECTURE = {
     "intermediate_size": 2560,
     "vocab_size": 65536,
 }
+# 现场坏包是 545280 字节；Pocket-0.3B 的 int4 外部权重大约 170MB。
+# 门槛远高于那个截断结果，也远低于一份真实权重，用来拒绝不完整的包。
+MIN_EXPORTED_WEIGHT_BYTES = 8 * 1024 * 1024
+_TOKENIZER_FILES = ("tokenizer.mtok", "tokenizer.txt", "tokenizer.json")
 _HOOK: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 _THREADS: list[threading.Thread] = []
 _STARTED: set[str] = set()
@@ -213,22 +219,29 @@ def run_training(
         result["reason"] = produced.get("reason") or "export_failed"
         result["artifacts"] = produced.get("artifacts") or []
         return result
+    from .mnn_backend import probe_package
+
+    staging = Path(produced["mnn_dir"])
+    trial = probe_package(staging, prompt="1+1=")
+    safe_trial = {key: trial.get(key) for key in ("ok", "reason", "output")}
+    result["trial_inference"] = safe_trial
+    _note_manifest(output_dir, trial_inference=safe_trial)
+    if not trial.get("ok"):
+        rejected = _reject_export(staging)
+        result["reason"] = "trial_inference_failed:" + str(trial.get("reason") or "")
+        result["artifacts"] = [str(rejected), str(output_dir / "EXPORT_MANIFEST.json")]
+        _note_manifest(output_dir, published=False, mnn_dir=str(rejected))
+        return result
+    final = _publish_export(staging, output_dir / "mnn")
     result["weights_produced"] = True
-    result["artifacts"] = produced.get("artifacts") or []
+    result["artifacts"] = [str(final), str(output_dir / "EXPORT_MANIFEST.json")]
+    _note_manifest(output_dir, published=True, mnn_dir=str(final))
     log_event(
         WEIGHTS_PRODUCED,
         data_version=result["data_version"],
         base_weight_version=result["base_weight_version"],
         artifacts=result["artifacts"],
     )
-    from .mnn_backend import trial_infer
-
-    trial = trial_infer(Path(produced["mnn_dir"]), prompt="1+1=")
-    safe_trial = {key: trial.get(key) for key in ("ok", "reason", "output")}
-    result["trial_inference"] = safe_trial
-    if not trial.get("ok"):
-        result["reason"] = "trial_inference_failed:" + str(trial.get("reason") or "")
-        return result
     result["ok"] = True
     result["reason"] = "exported_and_loaded"
     return result
@@ -298,14 +311,40 @@ def _row_to_chat(tokenizer: Any, row: dict[str, Any]) -> str:
         return messages[0]["content"] + "\n" + messages[1]["content"]
 
 
-def _export_mnn(merged: Path, output_dir: Path, export_script: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    mnn_dir = output_dir / "mnn"
-    mnn_dir.mkdir(parents=True, exist_ok=True)
-    command = [
+def build_export_command(merged: Path, dst: Path, cfg: dict[str, Any]) -> list[str]:
+    """拼出实际执行的 llmexport 命令。
+
+    `--path` 和 `--dst_path` 由这里固定，避免 stock llmexport 写到 `./model`。
+    `export_args` 里的其余参数原样保留；缺量化参数时才用配置顶层的 quant_bit / quant_block。
+    总会带上 `--disable_transformer_c4`：pymnn 3.6.2 加载默认 C4 图会在 RoPE 上报错。
+    新引擎仍能读非 C4 模型。
+    """
+    extra = _normalize_export_args(cfg)
+    tail = _strip_owned_dest(extra)
+    tail = _ensure_option(tail, "--export", "mnn")
+    if "--quant_bit" not in tail and not any(item.startswith("--quant_bit=") for item in tail):
+        tail.extend(["--quant_bit", str(cfg.get("quant_bit") or 4)])
+    if "--quant_block" not in tail and not any(item.startswith("--quant_block=") for item in tail):
+        tail.extend(["--quant_block", str(cfg.get("quant_block") or 64)])
+    if "--disable_transformer_c4" not in tail:
+        tail.append("--disable_transformer_c4")
+    return [
         sys.executable,
-        export_script,
+        "-m",
+        "geothink_phase1.pocket.llmexport_guard",
         "--path",
-        str(merged),
+        str(Path(merged).resolve()),
+        "--dst_path",
+        str(Path(dst).resolve()),
+        *tail,
+    ]
+
+
+def _normalize_export_args(cfg: dict[str, Any]) -> list[str]:
+    raw = cfg.get("export_args")
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return list(raw)
+    return [
         "--export",
         "mnn",
         "--quant_bit",
@@ -313,31 +352,195 @@ def _export_mnn(merged: Path, output_dir: Path, export_script: str, cfg: dict[st
         "--quant_block",
         str(cfg.get("quant_block") or 64),
     ]
-    started = os.path.getmtime(export_script)
-    proc = subprocess.run(command, cwd=str(mnn_dir), capture_output=True, text=True, timeout=3600, check=False)
-    produced = _newest_mnn_dir(merged, mnn_dir, started)
-    marker = {
-        "command": command,
-        "returncode": proc.returncode,
-        "stdout_tail": (proc.stdout or "")[-2000:],
-        "stderr_tail": (proc.stderr or "")[-2000:],
-        "mnn_dir": str(produced) if produced else "",
-    }
+
+
+def _strip_owned_dest(args: list[str]) -> list[str]:
+    """去掉 export_args 里的 --path / --dst_path，目的目录只由调用方决定。"""
+    out: list[str] = []
+    skip = False
+    for token in args:
+        if skip:
+            skip = False
+            continue
+        if token in {"--path", "--dst_path"}:
+            skip = True
+            continue
+        if token.startswith("--path=") or token.startswith("--dst_path="):
+            continue
+        out.append(token)
+    return out
+
+
+def _ensure_option(args: list[str], flag: str, value: str) -> list[str]:
+    out: list[str] = []
+    seen = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == flag and index + 1 < len(args):
+            out.extend([flag, value])
+            seen = True
+            index += 2
+            continue
+        if token.startswith(flag + "="):
+            out.extend([flag, value])
+            seen = True
+            index += 1
+            continue
+        out.append(token)
+        index += 1
+    if not seen:
+        return [flag, value, *out]
+    return out
+
+
+def exported_package_problems(path: Path) -> list[str]:
+    """列出还不能当作一份 MNN 包的原因。空列表表示文件层面齐全。"""
+    path = Path(path)
+    problems: list[str] = []
+    graph = path / "llm.mnn"
+    weight = path / "llm.mnn.weight"
+    config = path / "config.json"
+    if not graph.is_file() or graph.stat().st_size <= 0:
+        problems.append("llm.mnn_missing")
+    if not weight.is_file():
+        problems.append("llm.mnn.weight_missing")
+    else:
+        size = weight.stat().st_size
+        if size < MIN_EXPORTED_WEIGHT_BYTES:
+            problems.append(f"llm.mnn.weight_truncated:{size}")
+    if not config.is_file():
+        problems.append("config.json_missing")
+    else:
+        try:
+            loaded = json.loads(config.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if not isinstance(loaded, dict):
+            problems.append("config.json_invalid")
+    if not any((path / name).is_file() and (path / name).stat().st_size > 0 for name in _TOKENIZER_FILES):
+        problems.append("tokenizer_missing")
+    return problems
+
+
+def _export_env() -> dict[str, str]:
+    env = os.environ.copy()
+    root = str(PROJECT_DIR)
+    previous = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = root if not previous else root + os.pathsep + previous
+    return env
+
+
+def _write_manifest(output_dir: Path, marker: dict[str, Any]) -> None:
     (output_dir / "EXPORT_MANIFEST.json").write_text(
         json.dumps(marker, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    if proc.returncode != 0 or produced is None:
-        return {"ok": False, "reason": "mnn_export_failed", "artifacts": [str(output_dir / "EXPORT_MANIFEST.json")]}
-    return {"ok": True, "mnn_dir": str(produced), "artifacts": [str(produced), str(output_dir / "EXPORT_MANIFEST.json")]}
 
 
-def _newest_mnn_dir(merged: Path, output_dir: Path, _started: float) -> Path | None:
-    candidates = [output_dir, merged]
-    for path in candidates:
-        if (path / "llm.mnn").is_file() and (path / "config.json").is_file():
-            return path
-    return None
+def _note_manifest(output_dir: Path, **fields: Any) -> None:
+    path = output_dir / "EXPORT_MANIFEST.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.update(fields)
+    _write_manifest(output_dir, data)
+
+
+def _reject_export(staging: Path) -> Path:
+    """不把未通过检查的目录留在官方输出名 mnn/ 上。"""
+    rejected = staging.with_name("mnn.rejected")
+    if rejected.exists():
+        shutil.rmtree(rejected)
+    if staging.exists():
+        staging.rename(rejected)
+    return rejected
+
+
+def _publish_export(staging: Path, final: Path) -> Path:
+    if final.exists():
+        shutil.rmtree(final)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    staging.rename(final)
+    return final
+
+
+def _export_mnn(merged: Path, output_dir: Path, export_script: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    final = output_dir / "mnn"
+    if final.exists():
+        shutil.rmtree(final)
+    staging = output_dir / "mnn.exporting"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    command = build_export_command(merged, staging, cfg)
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(output_dir),
+            env=_export_env(),
+            capture_output=True,
+            text=True,
+            timeout=3600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        rejected = _reject_export(staging)
+        _write_manifest(
+            output_dir,
+            {
+                "command": command,
+                "returncode": None,
+                "stdout_tail": "",
+                "stderr_tail": "",
+                "mnn_dir": str(rejected),
+                "published": False,
+                "problems": ["export_timeout"],
+                "dst_path": str(rejected),
+                "llmexport": export_script,
+            },
+        )
+        return {
+            "ok": False,
+            "reason": "mnn_export_failed",
+            "artifacts": [str(output_dir / "EXPORT_MANIFEST.json")],
+        }
+    problems = exported_package_problems(staging)
+    stray = output_dir / "model"
+    marker: dict[str, Any] = {
+        "command": command,
+        "returncode": proc.returncode,
+        "stdout_tail": (proc.stdout or "")[-2000:],
+        "stderr_tail": (proc.stderr or "")[-2000:],
+        "mnn_dir": str(staging),
+        "published": False,
+        "problems": problems,
+        "dst_path": str(staging.resolve()),
+        "llmexport": export_script,
+    }
+    if (stray / "llm.mnn").is_file():
+        marker["ignored_default_model_dir"] = str(stray)
+    manifest = output_dir / "EXPORT_MANIFEST.json"
+    if proc.returncode != 0 or problems:
+        rejected = _reject_export(staging)
+        marker["mnn_dir"] = str(rejected)
+        _write_manifest(output_dir, marker)
+        if proc.returncode != 0:
+            reason = "mnn_export_failed"
+        else:
+            reason = "mnn_export_incomplete:" + ",".join(problems)
+        return {"ok": False, "reason": reason, "artifacts": [str(manifest)]}
+    _write_manifest(output_dir, marker)
+    return {
+        "ok": True,
+        "mnn_dir": str(staging),
+        "artifacts": [str(staging), str(manifest)],
+    }
 
 
 def _data_version(rows: list[dict[str, Any]]) -> str:

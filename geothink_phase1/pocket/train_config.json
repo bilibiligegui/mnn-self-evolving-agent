@@ -13,5 +13,5 @@
   "max_length": 512,
   "quant_bit": 4,
   "quant_block": 64,
-  "export_args": ["--export", "mnn", "--quant_bit", "4", "--quant_block", "64"]
+  "export_args": ["--export", "mnn", "--quant_bit", "4", "--quant_block", "64", "--disable_transformer_c4"]
 }
