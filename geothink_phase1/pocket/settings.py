@@ -225,6 +225,49 @@ def max_repairs() -> int:
         return DEFAULT_MAX_REPAIRS
 
 
+def state_dir() -> Path:
+    """Demand, samples, training jobs, and the live model pointer. Not a product switch."""
+    raw = _flag("GEOTHINK_POCKET_STATE_DIR")
+    return Path(raw).expanduser() if raw else PROJECT_DIR / "logs" / "pocket_state"
+
+
+def generated_tools_dir() -> Path:
+    raw = _flag("GEOTHINK_GENERATED_TOOLS")
+    return Path(raw).expanduser() if raw else PROJECT_DIR / "generated_tools"
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = _flag(name)
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+def train_min_samples() -> int:
+    return _positive_int("GEOTHINK_POCKET_TRAIN_MIN_SAMPLES", 8)
+
+
+def ship_min_samples() -> int:
+    return _positive_int("GEOTHINK_POCKET_SHIP_MIN_SAMPLES", 4)
+
+
+def ship_min_delta() -> float:
+    raw = _flag("GEOTHINK_POCKET_SHIP_MIN_DELTA")
+    if not raw:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
+def rollback_error_threshold() -> int:
+    return _positive_int("GEOTHINK_POCKET_ROLLBACK_ERRORS", 3)
+
+
 def compression_flag_on() -> bool:
     raw = _flag(POCKET_COMPRESS_ENV, "1").lower()
     if raw in _falsy:
@@ -271,3 +314,9 @@ def reset_pocket_runtime() -> None:
 
     reset_usage()
     reset_extra_tools()
+    try:
+        from .mnn_backend import reset_sessions
+
+        reset_sessions()
+    except Exception:
+        pass

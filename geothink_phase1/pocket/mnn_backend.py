@@ -24,6 +24,10 @@ from .settings import (
 
 _SKIP_REASON = ""
 _session: Any = None
+_session_is_real = False
+_test_loader: Any = None
+_inflight = 0
+_consecutive_errors = 0
 _lock = threading.Lock()
 
 
@@ -85,18 +89,38 @@ def try_load_real_model() -> tuple[bool, str]:
 
 
 def _try_load_locked() -> tuple[bool, str]:
-    global _session, _SKIP_REASON
+    global _session, _session_is_real, _SKIP_REASON
     if _is_llm_session(_session):
-        mark_real_weights_loaded(True)
+        if _session_is_real:
+            mark_real_weights_loaded(True)
         _SKIP_REASON = ""
         return True, ""
-    if not weights_available():
-        _SKIP_REASON = real_model_skip_reason()
+    if _test_loader is not None:
+        try:
+            _session = _test_loader(active_weights_path())
+        except Exception as exc:
+            _session = None
+            _session_is_real = False
+            mark_real_weights_loaded(False)
+            _SKIP_REASON = f"加载会话失败：{type(exc).__name__}"
+            return False, _SKIP_REASON
+        if not _is_llm_session(_session):
+            _session = None
+            _session_is_real = False
+            mark_real_weights_loaded(False)
+            _SKIP_REASON = "测试会话缺少 response/load"
+            return False, _SKIP_REASON
+        _session_is_real = False
         mark_real_weights_loaded(False)
-        return False, _SKIP_REASON
-    cfg = config_json_path()
+        _SKIP_REASON = ""
+        return True, ""
+    path = active_weights_path()
+    cfg = path / "config.json"
     if not cfg.is_file():
-        _SKIP_REASON = f"权重目录存在，但缺少官方 config.json：{cfg}"
+        if path == weights_dir() or not weights_available():
+            _SKIP_REASON = real_model_skip_reason()
+        else:
+            _SKIP_REASON = f"当前版本目录缺少 config.json：{cfg}"
         mark_real_weights_loaded(False)
         return False, _SKIP_REASON
     if not mnn_runtime_importable():
@@ -104,77 +128,299 @@ def _try_load_locked() -> tuple[bool, str]:
         mark_real_weights_loaded(False)
         return False, _SKIP_REASON
     try:
-        import MNN.llm as mllm  # type: ignore
-
-        cfg_path = cfg
-        try:
-            cfg_path = _write_runtime_config()
-        except Exception:
-            cfg_path = cfg
-        llm = mllm.create(str(cfg_path))
-        llm.load()
-        try:
-            # 官方 config.json 默认 mixed + temperature=0.8，结构化决策需要更确定的采样。
-            llm.set_config({
-                "temperature": 0.0,
-                "top_k": 1,
-                "top_p": 0.0,
-                "sampler_type": "greedy",
-            })
-        except Exception:
-            pass
-        try:
-            llm.generate_init()
-        except Exception:
-            pass
-        _session = llm
-        mark_real_weights_loaded(True)
-        _SKIP_REASON = ""
-        return True, ""
+        llm = _open_real_session(path)
     except Exception as exc:
         _session = None
+        _session_is_real = False
         mark_real_weights_loaded(False)
         _SKIP_REASON = f"加载 MNN LLM 会话失败：{type(exc).__name__}"
         return False, _SKIP_REASON
+    _session = llm
+    _session_is_real = True
+    mark_real_weights_loaded(True)
+    _SKIP_REASON = ""
+    return True, ""
+
+
+def _infer_on(model: Any, prompt: str | list[dict[str, str]]) -> str:
+    try:
+        model.reset()
+    except Exception:
+        pass
+    try:
+        # reset() 不会清掉 context.current_token；残留会污染下一轮首 token。
+        model.generate_init()
+    except Exception:
+        pass
+    if isinstance(prompt, list):
+        flat = "\n".join(str(item.get("content", "")) for item in prompt if isinstance(item, dict))
+    else:
+        flat = prompt
+    text = flat
+    try:
+        wrapped = model.apply_chat_template(prompt)
+        if isinstance(wrapped, str) and wrapped.strip():
+            text = wrapped
+    except Exception:
+        text = flat
+    out = model.response(text, False)
+    if out is None:
+        return ""
+    return str(out)
 
 
 def infer_text(prompt: str | list[dict[str, str]]) -> str:
-    """用已加载的官方权重做一次生成。每次独立回合，先 reset + generate_init。
-
-    prompt 可以是普通字符串，也可以是 [{'role': 'system'|'user'|..., 'content': ...}, ...]，
-    后者会按模型 chat template 分成 system/user 回合，避免把调度规则全部塞进 user。
-    """
+    """用当前已切换的会话做一次生成。进行中的调用保留自己拿到的会话对象。"""
+    global _inflight
     if not isinstance(prompt, (str, list)):
         prompt = str(prompt)
     with _lock:
         ok, reason = _try_load_locked()
-        if not ok or not real_weights_loaded() or not _is_llm_session(_session):
+        if not ok or not _is_llm_session(_session):
             raise RuntimeError(reason or "real MNN backend unavailable")
         model = _session
-        try:
-            model.reset()
-        except Exception:
-            pass
-        try:
-            # reset() 不会清掉 context.current_token；残留会污染下一轮首 token。
-            model.generate_init()
-        except Exception:
-            pass
-        if isinstance(prompt, list):
-            flat = "\n".join(str(m.get("content", "")) for m in prompt if isinstance(m, dict))
+        version = active_version_id()
+        _inflight += 1
+    try:
+        text = _infer_on(model, prompt)
+    except Exception:
+        _note_inference_error(model, version)
+        raise
+    finally:
+        with _lock:
+            _inflight = max(0, _inflight - 1)
+    if not str(text).strip():
+        _note_inference_error(model, version)
+        return ""
+    _note_inference_success(model, version)
+    return text
+
+
+def _version_file() -> Path:
+    from .settings import state_dir
+
+    return state_dir() / "model_versions.json"
+
+
+def _read_versions() -> dict[str, Any]:
+    path = _version_file()
+    if not path.is_file():
+        return {
+            "current": {"id": "official", "path": str(weights_dir())},
+            "previous_stable": None,
+            "candidate": None,
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("current", {"id": "official", "path": str(weights_dir())})
+    data.setdefault("previous_stable", None)
+    data.setdefault("candidate", None)
+    return data
+
+
+def _write_versions(data: dict[str, Any]) -> None:
+    path = _version_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def active_version_id() -> str:
+    current = _read_versions().get("current") or {}
+    return str(current.get("id") or "official")
+
+
+def active_weights_path() -> Path:
+    current = _read_versions().get("current") or {}
+    raw = current.get("path")
+    if raw and Path(raw).is_dir():
+        return Path(raw)
+    return weights_dir()
+
+
+def set_session_loader_for_test(loader: Any) -> None:
+    """测试专用会话工厂。不会把 real_weights_loaded 设为 True。"""
+    global _test_loader, _session, _session_is_real
+    with _lock:
+        _test_loader = loader
+        _session = None
+        _session_is_real = False
+    mark_real_weights_loaded(False)
+
+
+def reset_sessions() -> None:
+    global _session, _session_is_real, _test_loader, _inflight, _consecutive_errors, _SKIP_REASON
+    with _lock:
+        _session = None
+        _session_is_real = False
+        _test_loader = None
+        _inflight = 0
+        _consecutive_errors = 0
+        _SKIP_REASON = ""
+    mark_real_weights_loaded(False)
+
+
+def _runtime_config_for(path: Path) -> Path:
+    official = path / "config.json"
+    data = json.loads(official.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        data = {}
+    data["sampler_type"] = "greedy"
+    data["temperature"] = 0.0
+    data["top_k"] = 1
+    data["top_p"] = 0.0
+    data["min_p"] = 0.0
+    dest = path / "config.geothink-runtime.json"
+    dest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def _open_real_session(path: Path) -> Any:
+    import MNN.llm as mllm  # type: ignore
+
+    cfg = path / "config.json"
+    try:
+        cfg = _runtime_config_for(path)
+    except Exception:
+        cfg = path / "config.json"
+    llm = mllm.create(str(cfg))
+    llm.load()
+    try:
+        llm.set_config({
+            "temperature": 0.0,
+            "top_k": 1,
+            "top_p": 0.0,
+            "sampler_type": "greedy",
+        })
+    except Exception:
+        pass
+    try:
+        llm.generate_init()
+    except Exception:
+        pass
+    return llm
+
+
+def _open_session(path: Path) -> tuple[Any, bool]:
+    if _test_loader is not None:
+        return _test_loader(path), False
+    return _open_real_session(path), True
+
+
+def trial_infer(path: Path, prompt: str = "1+1=") -> dict[str, Any]:
+    """在隔离会话里试跑一次。不替换正在服务的会话。"""
+    try:
+        session, _is_real = _open_session(Path(path))
+        if not _is_llm_session(session):
+            return {"ok": False, "reason": "session_missing_response", "output": ""}
+        text = _infer_on(session, prompt)
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}:{exc}", "output": ""}
+    if not str(text).strip():
+        return {"ok": False, "reason": "empty_inference", "output": ""}
+    return {"ok": True, "reason": "", "output": str(text), "session": session}
+
+
+def switch_live(path: Path, version_id: str) -> dict[str, Any]:
+    """试推理通过后，原子替换新请求使用的会话。进行中的请求仍持有旧对象。"""
+    global _session, _session_is_real, _consecutive_errors
+    trial = trial_infer(path)
+    if not trial.get("ok") or trial.get("session") is None:
+        return {"switched": False, "reason": trial.get("reason") or "trial_failed"}
+    from .events import WEIGHTS_LIVE, log_event
+
+    with _lock:
+        versions = _read_versions()
+        previous = versions.get("current")
+        _session = trial["session"]
+        _session_is_real = _test_loader is None
+        _consecutive_errors = 0
+        if _session_is_real:
+            mark_real_weights_loaded(True)
         else:
-            flat = prompt
-        text = flat
-        try:
-            wrapped = model.apply_chat_template(prompt)
-            if isinstance(wrapped, str) and wrapped.strip():
-                text = wrapped
-        except Exception:
-            text = flat
-        out = model.response(text, False)
-        if out is None:
-            return ""
-        return str(out)
+            mark_real_weights_loaded(False)
+        _write_versions(
+            {
+                "current": {"id": version_id, "path": str(Path(path))},
+                "previous_stable": previous,
+                "candidate": {"id": version_id, "path": str(Path(path))},
+            }
+        )
+    log_event(WEIGHTS_LIVE, version=version_id, path=str(Path(path)))
+    return {"switched": True, "reason": "live", "version": version_id}
+
+
+def _rollback_locked() -> bool:
+    global _session, _session_is_real, _consecutive_errors
+    versions = _read_versions()
+    previous = versions.get("previous_stable")
+    if not isinstance(previous, dict) or not previous.get("path"):
+        return False
+    if not Path(str(previous["path"])).is_dir() and _test_loader is None:
+        return False
+    try:
+        session, is_real = _open_session(Path(str(previous["path"])))
+    except Exception:
+        return False
+    if not _is_llm_session(session):
+        return False
+    _session = session
+    _session_is_real = is_real
+    _consecutive_errors = 0
+    if is_real:
+        mark_real_weights_loaded(True)
+    else:
+        mark_real_weights_loaded(False)
+    # 失败的候选留在 candidate，不能变成下一份稳定版本。
+    _write_versions(
+        {
+            "current": previous,
+            "previous_stable": previous,
+            "candidate": versions.get("candidate"),
+        }
+    )
+    return True
+
+
+def rollback_live() -> dict[str, Any]:
+    from .events import WEIGHTS_ROLLED_BACK, log_event
+
+    with _lock:
+        ok = _rollback_locked()
+        version = active_version_id()
+    if not ok:
+        return {"rolled_back": False, "reason": "no_previous_stable", "version": version}
+    log_event(WEIGHTS_ROLLED_BACK, version=version)
+    return {"rolled_back": True, "reason": "restored_previous_stable", "version": version}
+
+
+def _note_inference_success(model: Any, version: str) -> None:
+    global _consecutive_errors
+    with _lock:
+        if model is _session and version == active_version_id():
+            _consecutive_errors = 0
+
+
+def _note_inference_error(model: Any, version: str) -> None:
+    global _consecutive_errors
+    from .settings import rollback_error_threshold
+
+    rolled = False
+    with _lock:
+        if model is not _session or version != active_version_id():
+            return
+        _consecutive_errors += 1
+        if _consecutive_errors >= rollback_error_threshold():
+            rolled = _rollback_locked()
+    if rolled:
+        from .events import WEIGHTS_ROLLED_BACK, log_event
+
+        log_event(WEIGHTS_ROLLED_BACK, version=active_version_id(), reason="inference_errors")
 
 
 def official_download_hint() -> str:

@@ -990,6 +990,26 @@ class TutorSession:
             )
         except Exception:
             return False
+        try:
+            from .pocket.codegen import recover_accepted_tools
+
+            recover_accepted_tools()
+        except Exception:
+            pass
+        try:
+            from .pocket.background import enqueue_demand_job
+            from .pocket.demand import resume_incomplete_demands
+
+            for key in resume_incomplete_demands():
+                enqueue_demand_job(key)
+        except Exception:
+            pass
+        try:
+            from .pocket.train import resume_interrupted_jobs
+
+            resume_interrupted_jobs()
+        except Exception:
+            pass
         begin_pocket_attempt()
         ready = initialize_pocket()
         if not ready:
@@ -1022,9 +1042,14 @@ class TutorSession:
                         prior = getattr(self, "_pocket_state", None)
                 else:
                     prior = getattr(self, "_pocket_state", None)
+                prior = dict(prior or {})
+                prior.setdefault("thread_id", self.thread_id)
                 handled = try_handle_user_message(student_message, prior_state=prior)
                 if handled is not None:
                     out = persist_short_circuit(self, handled)
+                    if isinstance(out, dict):
+                        out = dict(out)
+                        out["cloud_calls_this_turn"] = handled.get("cloud_calls_this_turn", 0)
                     self._detach_background(student_message, out)
                     return out
 

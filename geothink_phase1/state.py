@@ -76,6 +76,7 @@ class TutorState(TypedDict):
     verify_status: VerifyStatus | None
     reply_text: str
     api_error: str | None
+    cloud_calls_this_turn: int
     turn_trace: list[CallTrace]
     visible_messages: list[ChatTurn]
     # 诊断控制与摘要（估计值只放在 diagnosis 内，不散落为顶层重复字段）
@@ -136,6 +137,7 @@ def default_state(
         "verify_status": None,
         "reply_text": "",
         "api_error": None,
+        "cloud_calls_this_turn": 0,
         "turn_trace": [],
         "visible_messages": [],
         "diagnosis_processed": False,

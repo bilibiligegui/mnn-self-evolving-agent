@@ -8,31 +8,83 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable
 
-from .learning import claim_capability_improved, record_verified_sample
+from .learning import check_summary_fidelity, claim_capability_improved, record_verified_sample
 
 _lock = threading.Lock()
 _signals: list[dict[str, Any]] = []
 _jobs: list[tuple[Any, ...]] = []
 _threads: list[threading.Thread] = []
 _shipped: list[dict[str, Any]] = []
+_queued_keys: set[str] = set()
+_epoch = 0
+
+
+def current_epoch() -> int:
+    with _lock:
+        return _epoch
 
 
 def reset_background() -> None:
+    global _epoch
+    with _lock:
+        _epoch += 1
     join_background(timeout=0.2)
     with _lock:
         _signals.clear()
         _jobs.clear()
         _threads.clear()
         _shipped.clear()
+        _queued_keys.clear()
 
 
-def note_missing_tool(name: str, message: str) -> None:
-    """记下一次「没有合适工具」。同类请求再次出现时排进后台，不在这里编译。"""
+def note_missing_tool(
+    name: str,
+    message: str,
+    *,
+    arguments: dict[str, Any] | None = None,
+    thread_id: str = "",
+) -> None:
+    """记下一次「没有合适工具」。重复需求在后台生成，不在这个回合里编译。"""
     with _lock:
-        _signals.append({"kind": "missing_tool", "tool": name or "", "message": message or ""})
-        similar = [row for row in _signals if row["kind"] == "missing_tool" and row["tool"] == (name or "")]
-        if len(similar) >= 2:
-            _jobs.append(("missing_tool", name or "", message or ""))
+        _signals.append(
+            {
+                "kind": "missing_tool",
+                "tool": name or "",
+                "message": message or "",
+                "arguments": arguments or {},
+            }
+        )
+    from .demand import record_missing_tool
+
+    key = record_missing_tool(name, message, arguments=arguments, thread_id=thread_id)
+    if not key:
+        return
+    with _lock:
+        if key in _queued_keys:
+            return
+        _queued_keys.add(key)
+        _jobs.append(("missing_tool", key))
+
+
+def note_cloud_demand(message: str, *, thread_id: str = "") -> None:
+    """Pocket 选择了 use_cloud。只入队，不在回合里调用模型做需求分析。"""
+    from .demand import record_cloud_demand
+
+    if not record_cloud_demand(message, thread_id=thread_id):
+        return
+    with _lock:
+        if "analyze_demands" in _queued_keys:
+            return
+        _queued_keys.add("analyze_demands")
+        _jobs.append(("analyze_demands",))
+
+
+def enqueue_demand_job(key: str) -> None:
+    with _lock:
+        if key in _queued_keys:
+            return
+        _queued_keys.add(key)
+        _jobs.append(("missing_tool", key))
 
 
 def enqueue_job(fn: Callable[[], None]) -> None:
@@ -54,16 +106,39 @@ def detach_background_review(payload: dict[str, Any] | None = None) -> bool:
     if job is None:
         return False
 
+    epoch = current_epoch()
+
     def _run() -> None:
         try:
+            if epoch != current_epoch():
+                return
             if job[0] == "callable":
                 job[1]()
+            elif job[0] == "missing_tool":
+                from .demand import run_production_for_key
+
+                run_production_for_key(str(job[1]))
+                if epoch != current_epoch():
+                    from .tools import discard_tool
+
+                    discard_tool(str(job[1]))
+            elif job[0] == "analyze_demands":
+                from .demand import run_production_cloud_analysis
+
+                run_production_cloud_analysis()
             else:
+                # 旧的薄记录没有规格，也不能再假装已经生成了工具。
                 run_background_review(
-                    [{"kind": "missing_tool", "tool": job[1], "message": job[2]}]
+                    [{"kind": "missing_tool", "tool": job[1], "message": job[2] if len(job) > 2 else ""}]
                 )
         except Exception:
             return
+        finally:
+            with _lock:
+                if job[0] == "missing_tool":
+                    _queued_keys.discard(str(job[1]))
+                elif job[0] == "analyze_demands":
+                    _queued_keys.discard("analyze_demands")
 
     thread = threading.Thread(target=_run, name="geothink-background", daemon=True)
     thread.start()
@@ -141,11 +216,29 @@ def run_background_review(
         quote = str(row.get("quote") or "")
         source = originals or str(row.get("original") or "")
         if verify_against_originals(source, quote):
+            faithful, fidelity = check_summary_fidelity(source, quote)
+            if not faithful:
+                result["rejected_corrections"].append(quote)
+                result.setdefault("fidelity_reasons", []).append(fidelity)
+                continue
             record_verified_sample(
                 kind="summary_review",
-                payload={"quote": quote, "original": source},
+                task_type="summary_correction",
+                task_family=str(row.get("task_family") or "summary"),
+                session_id=str(row.get("session_id") or ""),
+                inputs={"original": source},
+                model_output=row.get("model_output"),
+                target_output=quote,
+                verification_basis="original_dialogue",
+                payload={
+                    "quote": quote,
+                    "original": source,
+                    "model_output": row.get("model_output"),
+                    "fidelity": fidelity,
+                },
                 verified_by="original_dialogue",
                 path=row.get("sample_path"),
+                schedule=False,
             )
             result["verified"].append(quote)
         else:

@@ -39,6 +39,16 @@ def _register(spec: ToolSpec) -> None:
         _REGISTRY[alias] = spec
 
 
+def discard_tool(name: str) -> None:
+    """去掉一个动态工具。不删除内置计算工具。"""
+    spec = _REGISTRY.get(name)
+    if spec is None or spec.name in {"evaluate_expression", "run_calculations", "calc_tool"}:
+        return
+    for key, value in list(_REGISTRY.items()):
+        if value.name == spec.name:
+            _REGISTRY.pop(key, None)
+
+
 def reset_extra_tools() -> None:
     """去掉动态注册的工具，保留内置 calc。"""
     builtin = {"evaluate_expression", "run_calculations", "calc_tool"}
