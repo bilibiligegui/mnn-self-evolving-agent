@@ -15,6 +15,7 @@ add_library(geothink SHARED
     src/mixer.cpp
     src/score_official.cpp
     src/evidence_assemble.cpp
+    src/tool_validate.cpp
 )
 
 target_include_directories(geothink

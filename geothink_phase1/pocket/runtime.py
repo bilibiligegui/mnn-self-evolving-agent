@@ -79,8 +79,26 @@ def _needs_cloud_explanation(decision: PocketDecision, execution: ToolExecution)
     return False
 
 
-def _explain_with_cloud(student_message: str, tool_name: str, reply_body: str, result: Any) -> tuple[str, int]:
+def _explain_with_cloud(
+    student_message: str,
+    tool_name: str,
+    reply_body: str,
+    result: Any,
+    *,
+    prior_state: dict[str, Any] | None = None,
+) -> tuple[str, int]:
     """把已取得的工具结果交给云端解释，不再次调用工具。无密钥时不伪造回复，退回模板。"""
+    visible = list((prior_state or {}).get("visible_messages") or [])
+    try:
+        from .compress import history_text_for_cloud
+
+        history = history_text_for_cloud(
+            visible,
+            thread_id=str((prior_state or {}).get("thread_id") or "default"),
+            tool_results_text=f"{tool_name}: {result}",
+        )
+    except Exception:
+        history = ""
     messages = [
         {
             "role": "system",
@@ -92,6 +110,7 @@ def _explain_with_cloud(student_message: str, tool_name: str, reply_body: str, r
         {
             "role": "user",
             "content": (
+                f"{history}\n"
                 f"学生原话：{student_message}\n"
                 f"已调用工具：{tool_name}\n"
                 f"工具结果：{result}\n"
@@ -178,14 +197,56 @@ def try_handle_user_message(
         state["api_error"] = None
         state["selected_action"] = None  # 不覆盖教学动作
         state["visible_messages"] = _append_visible(state, student_message, reply)
+        state["cloud_calls_this_turn"] = 0  # type: ignore[typeddict-item]
         record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="clarify"))
         return state  # type: ignore[return-value]
 
-    # call_tool
+    # call_tool：先由 C++ 校验工具名、必填参数和权限，通过后才执行。
     spec = find_tool(decision.tool)
+    from geothink_native import validate_tool_call
+    from .tools import registered_tools
+
+    allowed = [item.name for item in registered_tools()]
     if spec is None:
-        record(UsageEvent(kind="pocket", role="route", ok=False, note="unknown_tool", skipped_cloud=False))
-        return None  # 工具名不存在，沿用云端路径
+        status = validate_tool_call(decision.tool or "", allowed, [], [], confirmed=confirmed)
+        record(UsageEvent(kind="pocket", role="route", ok=False, note=f"cpp_{status}", skipped_cloud=False))
+        from .background import note_missing_tool
+
+        note_missing_tool(decision.tool or "", student_message)
+        return None
+    required = [key for key, meta in spec.parameters.items() if meta.get("required")]
+    provided = []
+    raw_args = dict(decision.arguments or {})
+    for key, meta in spec.parameters.items():
+        names = [key, *list(meta.get("aliases") or [])]
+        if any(raw_args.get(name) not in (None, "") for name in names):
+            provided.append(key)
+    try:
+        status = validate_tool_call(
+            spec.name,
+            allowed,
+            required,
+            provided,
+            requires_confirmation=spec.requires_confirmation,
+            confirmed=confirmed,
+        )
+    except Exception as exc:
+        record(UsageEvent(kind="pocket", role="route", ok=False, note=f"cpp_validate:{exc}", skipped_cloud=False))
+        return None
+    if status == "missing":
+        reply = f"请补充以下参数后再试：{', '.join(name for name in required if name not in provided)}。"
+        state = dict(prior_state or default_state(student_message=student_message))
+        state["student_message"] = student_message
+        state["reply_text"] = reply
+        state["api_error"] = None
+        state["selected_action"] = None
+        state["visible_messages"] = _append_visible(state, student_message, reply)
+        state["cloud_calls_this_turn"] = 0  # type: ignore[typeddict-item]
+        record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="cpp_missing"))
+        return state  # type: ignore[return-value]
+    if status != "ok":
+        record(UsageEvent(kind="pocket", role="route", ok=False, note=f"cpp_{status}", skipped_cloud=False))
+        return None
     bound, err = bind_arguments(spec, decision.arguments)
     if err and err.startswith("missing:"):
         missing = err.split(":", 1)[1].split(",")
@@ -196,6 +257,7 @@ def try_handle_user_message(
         state["api_error"] = None
         state["selected_action"] = None
         state["visible_messages"] = _append_visible(state, student_message, reply)
+        state["cloud_calls_this_turn"] = 0  # type: ignore[typeddict-item]
         record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="missing_args"))
         return state  # type: ignore[return-value]
     if err or bound is None:
@@ -230,7 +292,13 @@ def try_handle_user_message(
     reply = format_tool_reply(spec, execution)
     cloud_calls = 0
     if _needs_cloud_explanation(decision, execution):
-        reply, cloud_calls = _explain_with_cloud(student_message, spec.name, reply, execution.result)
+        reply, cloud_calls = _explain_with_cloud(
+            student_message,
+            spec.name,
+            reply,
+            execution.result,
+            prior_state=prior_state,
+        )
     else:
         record(UsageEvent(kind="pocket", role="present", skipped_cloud=True, ok=True, note="direct_template"))
 
@@ -241,8 +309,7 @@ def try_handle_user_message(
     state["selected_action"] = None
     state["visible_messages"] = _append_visible(state, student_message, reply)
     state["pocket_tool_results"] = execution.result  # type: ignore[typeddict-item]
-    if cloud_calls == 0:
-        pass
+    state["cloud_calls_this_turn"] = cloud_calls  # type: ignore[typeddict-item]
     return state  # type: ignore[return-value]
 
 

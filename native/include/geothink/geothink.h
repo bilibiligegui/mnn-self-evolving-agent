@@ -165,6 +165,25 @@ int geothink_assemble_confirmed_gaps(
     size_t errbuf_n
 );
 
+enum {
+    GEOTHINK_TOOL_OK = 0,
+    GEOTHINK_TOOL_UNKNOWN = 1,
+    GEOTHINK_TOOL_MISSING = 2,
+    GEOTHINK_TOOL_FORBIDDEN = 3
+};
+
+/* 在线路径：执行已注册 C++ 函数之前，校验工具名、必填参数和权限。 */
+int geothink_validate_tool_call(
+    const char *tool_name,
+    const char *allowed_csv,
+    const char *required_csv,
+    const char *provided_csv,
+    int32_t requires_confirmation,
+    int32_t confirmed,
+    char *errbuf,
+    size_t errbuf_n
+);
+
 #ifdef __cplusplus
 }
 #endif

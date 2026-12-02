@@ -1,6 +1,6 @@
 """真实 MNN-Pocket-0.3B-MNN 生成会话。
 
-生产路径：未显式关闭且官方权重与 MNN 运行时可用时，
+生产路径在初始化完成后使用官方权重：
 经 MNN.llm.create(config.json) + load() 建立会话，用 response() 推理。
 set_pocket_override 不得把 real_weights_loaded 置为 True。
 """
@@ -63,9 +63,8 @@ def real_model_skip_reason() -> str:
         return (
             "未找到本地 MNN-Pocket-0.3B-MNN 权重"
             f"（目录 {weights_dir()} 不存在或没有 .mnn 文件）。"
-            " 主验收不自动下载。如需真实推理，请从官方仓库合法获取："
-            f" {HF_REPO_URL} （模型卡对应 {HF_REPO_ID}），"
-            " 并通过 GEOTHINK_POCKET_WEIGHTS 指向该目录。"
+            " 启动时会从官方仓库自动下载到该目录："
+            f" {HF_REPO_URL} （模型卡对应 {HF_REPO_ID}）。"
         )
     if not config_json_path().is_file():
         return f"权重目录存在，但缺少官方 config.json：{config_json_path()}"
@@ -180,7 +179,7 @@ def infer_text(prompt: str | list[dict[str, str]]) -> str:
 
 def official_download_hint() -> str:
     return (
-        "请只从 Hugging Face 官方仓库下载："
+        "官方权重由系统从 Hugging Face 仓库自动获取："
         f" {HF_REPO_URL} 。不要使用非官方镜像，不要绕过许可或登录墙。"
         f" 仓库 id：{HF_REPO_ID}。"
     )

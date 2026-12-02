@@ -228,6 +228,17 @@ def _bind(lib: ctypes.CDLL) -> None:
         c_char_p,
         c_size_t,
     ]
+    lib.geothink_validate_tool_call.restype = c_int
+    lib.geothink_validate_tool_call.argtypes = [
+        c_char_p,
+        c_char_p,
+        c_char_p,
+        c_char_p,
+        c_int32,
+        c_int32,
+        c_char_p,
+        c_size_t,
+    ]
 
 
 def reset_loader() -> None:
@@ -754,3 +765,44 @@ def assemble_confirmed_gaps(identifiable: dict[str, dict[str, Any]]) -> list[str
         return [_dec(out.skills[i]) or "" for i in range(out.n_skills)]
     finally:
         lib.geothink_gaps_out_free(out_ptr)
+
+
+GEOTHINK_TOOL_OK = 0
+GEOTHINK_TOOL_UNKNOWN = 1
+GEOTHINK_TOOL_MISSING = 2
+GEOTHINK_TOOL_FORBIDDEN = 3
+
+
+def _csv_bytes(text: str) -> bytes:
+    return (text or "").encode("utf-8")
+
+
+def validate_tool_call(
+    tool_name: str,
+    allowed_names: list[str],
+    required_names: list[str],
+    provided_names: list[str],
+    *,
+    requires_confirmation: bool = False,
+    confirmed: bool = False,
+) -> str:
+    """C++ 校验工具名、必填参数和权限。返回 ok / missing / forbidden / unknown。"""
+    lib = require_lib()
+    errbuf = ctypes.create_string_buffer(256)
+    rc = lib.geothink_validate_tool_call(
+        _csv_bytes(tool_name),
+        _csv_bytes(",".join(allowed_names)),
+        _csv_bytes(",".join(required_names)),
+        _csv_bytes(",".join(provided_names)),
+        1 if requires_confirmation else 0,
+        1 if confirmed else 0,
+        errbuf,
+        256,
+    )
+    if rc == GEOTHINK_TOOL_OK:
+        return "ok"
+    if rc == GEOTHINK_TOOL_MISSING:
+        return "missing"
+    if rc == GEOTHINK_TOOL_FORBIDDEN:
+        return "forbidden"
+    return "unknown"

@@ -5,53 +5,43 @@ from pathlib import Path
 import geothink_native as native
 from geothink_phase1.pocket.decide import set_pocket_override
 from geothink_phase1.pocket.settings import (
-    pocket_disabled_reason,
-    pocket_forced_off,
+    pocket_initialization_error,
     pocket_logic_enabled,
-    pocket_requested,
+    pocket_test_isolated,
     real_runtime_ready,
     real_weights_loaded,
     reset_pocket_runtime,
+    set_pocket_test_isolation,
 )
 from hybrid_diagnosis import AREA_ITEMS, AREA_SKILLS, diagnose
 
 
-def test_pocket_defaults_on_when_weights_and_runtime_ready(monkeypatch):
-    monkeypatch.delenv("GEOTHINK_POCKET", raising=False)
-    assert pocket_forced_off() is False
-    if not real_runtime_ready():
-        assert pocket_requested() is True
-        assert pocket_logic_enabled() is False
-        assert pocket_disabled_reason()
-        return
-    assert pocket_requested() is True
-    assert pocket_logic_enabled() is True
-    # 默认开启逻辑并不等于已经加载真实权重
+def test_test_isolation_skips_real_pocket_without_a_product_switch():
+    assert pocket_test_isolated() is True
+    assert pocket_logic_enabled() is False
+    assert pocket_initialization_error() == ""
     assert real_weights_loaded() is False
 
 
-def test_pocket_forced_off_even_when_runtime_ready(monkeypatch):
-    for value in ("0", "false", "off", "no", "f", "n", ""):
-        monkeypatch.setenv("GEOTHINK_POCKET", value)
-        assert pocket_requested() is False
-        assert pocket_forced_off() is True
+def test_env_value_does_not_disable_pocket(monkeypatch):
+    set_pocket_test_isolation(False)
+    monkeypatch.setenv("GEOTHINK_POCKET", "0")
+    monkeypatch.setattr(
+        "geothink_phase1.pocket.settings.ensure_official_weights",
+        lambda: False,
+    )
+    if real_runtime_ready():
+        assert pocket_logic_enabled() is True
+        assert pocket_initialization_error() == ""
+    else:
         assert pocket_logic_enabled() is False
-        reason = pocket_disabled_reason()
-        assert "显式关闭" in reason
+        assert "初始化失败" in pocket_initialization_error()
+        assert "关闭" not in pocket_initialization_error()
+    assert real_weights_loaded() is False
 
 
-def test_pocket_auto_disabled_without_weights(monkeypatch, tmp_path):
-    monkeypatch.delenv("GEOTHINK_POCKET", raising=False)
-    monkeypatch.setenv("GEOTHINK_POCKET_WEIGHTS", str(tmp_path / "missing-weights"))
-    assert pocket_requested() is True
-    assert pocket_logic_enabled() is False
-    reason = pocket_disabled_reason()
-    assert "权重" in reason
-    assert "自动关闭" in reason
-
-
-def test_pocket_auto_disabled_when_mnn_unimportable(monkeypatch):
-    monkeypatch.delenv("GEOTHINK_POCKET", raising=False)
+def test_missing_mnn_reports_init_failure_and_retries(monkeypatch):
+    set_pocket_test_isolation(False)
     monkeypatch.setattr(
         "geothink_phase1.pocket.settings.weights_available",
         lambda: True,
@@ -60,15 +50,20 @@ def test_pocket_auto_disabled_when_mnn_unimportable(monkeypatch):
         "geothink_phase1.pocket.settings.mnn_runtime_importable",
         lambda: False,
     )
-    assert pocket_requested() is True
     assert pocket_logic_enabled() is False
-    reason = pocket_disabled_reason()
+    reason = pocket_initialization_error()
+    assert "初始化失败" in reason
     assert "MNN" in reason
-    assert "自动关闭" in reason
+    assert "关闭" not in reason
+    assert pocket_logic_enabled() is False
+    from geothink_phase1.pocket.settings import begin_pocket_attempt
+
+    begin_pocket_attempt()
+    assert pocket_logic_enabled() is False
+    assert "初始化失败" in pocket_initialization_error()
 
 
-def test_override_enables_logic_but_not_real_weights(monkeypatch):
-    monkeypatch.setenv("GEOTHINK_POCKET", "0")
+def test_override_enables_logic_but_not_real_weights():
     reset_pocket_runtime()
     set_pocket_override(lambda user, ctx: '{"decision":"use_cloud"}')
     assert pocket_logic_enabled() is True

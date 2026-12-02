@@ -18,6 +18,7 @@ from geothink_phase1.pocket.settings import (
     pocket_logic_enabled,
     real_weights_loaded,
     reset_pocket_runtime,
+    set_pocket_test_isolation,
     weights_available,
 )
 
@@ -83,14 +84,13 @@ def test_real_model_loads_weights_and_infers():
 def test_override_does_not_mark_real_weights_loaded(monkeypatch):
     reset_pocket_runtime()
     set_pocket_override(lambda user, ctx: '{"decision":"use_cloud","reason":"override"}')
-    monkeypatch.setenv("GEOTHINK_POCKET", "1")
     assert pocket_logic_enabled() is True
     assert real_weights_loaded() is False
 
 
 def test_real_local_tool_call_without_cloud(monkeypatch):
     _require_real_model()
-    monkeypatch.setenv("GEOTHINK_POCKET", "1")
+    set_pocket_test_isolation(False)
     monkeypatch.delenv("GEOTHINK_LLM_PROVIDER", raising=False)
     set_pocket_override(None)
     set_generate_override(
@@ -109,7 +109,7 @@ def test_real_invalid_output_falls_back_and_optional_cloud(monkeypatch):
     from geothink_phase1.pocket.decide import parse_decision
 
     _require_real_model()
-    monkeypatch.setenv("GEOTHINK_POCKET", "1")
+    set_pocket_test_isolation(False)
     monkeypatch.delenv("GEOTHINK_LLM_PROVIDER", raising=False)
     set_pocket_override(None)
     set_generate_override(None)
@@ -136,7 +136,7 @@ def test_real_invalid_output_falls_back_and_optional_cloud(monkeypatch):
 
 def test_real_compression_keeps_latest_correction(monkeypatch):
     _require_real_model()
-    monkeypatch.setenv("GEOTHINK_POCKET", "1")
+    set_pocket_test_isolation(False)
     monkeypatch.setenv("GEOTHINK_POCKET_COMPRESS", "1")
     monkeypatch.setenv("GEOTHINK_POCKET_COMPRESS_TOKENS", "50")
     monkeypatch.setenv("GEOTHINK_POCKET_KEEP_TURNS", "2")

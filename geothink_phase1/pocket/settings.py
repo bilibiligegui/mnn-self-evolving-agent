@@ -1,11 +1,16 @@
-"""Pocket 开关与路径。权重与 MNN 可用时默认开启；勿把假后端当成真实权重已加载。"""
+"""Pocket 是内建组件：启动时准备官方权重，不提供产品开关。
+
+测试可通过 set_pocket_test_isolation 避免下载和真实模型。那不是产品设置。
+假后端不得被当成真实权重已加载。
+"""
 
 from __future__ import annotations
 
 import os
+import sys
+import threading
 from pathlib import Path
 
-POCKET_ENV = "GEOTHINK_POCKET"
 POCKET_WEIGHTS_ENV = "GEOTHINK_POCKET_WEIGHTS"
 POCKET_COMPRESS_ENV = "GEOTHINK_POCKET_COMPRESS"
 POCKET_TOKEN_BUDGET_ENV = "GEOTHINK_POCKET_COMPRESS_TOKENS"
@@ -22,39 +27,31 @@ DEFAULT_TOKEN_BUDGET = 2048
 DEFAULT_KEEP_TURNS = 2
 DEFAULT_MAX_REPAIRS = 3
 
-_truthy = {"1", "true", "t", "yes", "y", "on"}
 _falsy = {"0", "false", "f", "no", "n", "off", ""}
 
 # 仅在成功加载真实 MNN 会话后置 True；set_pocket_override 不得改写此项。
 _real_weights_loaded = False
-_disabled_reason = ""
+_init_error = ""
+_fetch_error = ""
+_test_isolation = False
+# 同一次启动或同一轮里失败不重复下载；begin_pocket_attempt 之后会再试。
+_attempt_generation = 0
+_attempted_generation = -1
+_init_lock = threading.Lock()
 
 
 def _flag(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
-def _pocket_env_raw() -> str | None:
-    """未设置时返回 None；设置了则返回去空白、小写后的值。"""
-    if POCKET_ENV not in os.environ:
-        return None
-    return os.environ.get(POCKET_ENV, "").strip().lower()
+def set_pocket_test_isolation(active: bool) -> None:
+    """测试专用。为真时不下载权重、不加载真实模型。不是产品设置。"""
+    global _test_isolation
+    _test_isolation = bool(active)
 
 
-def pocket_forced_off() -> bool:
-    """显式 GEOTHINK_POCKET=0 / false / off / no 等必须强制关闭。"""
-    raw = _pocket_env_raw()
-    return raw is not None and raw in _falsy
-
-
-def pocket_requested() -> bool:
-    """未设置环境变量时视为请求开启；显式假值则关闭；显式真值则开启。"""
-    raw = _pocket_env_raw()
-    if raw is None:
-        return True
-    if raw in _falsy:
-        return False
-    return raw in _truthy
+def pocket_test_isolated() -> bool:
+    return _test_isolation
 
 
 def weights_dir() -> Path:
@@ -95,6 +92,97 @@ def mnn_runtime_importable() -> bool:
 
 def real_runtime_ready() -> bool:
     return weights_available() and mnn_runtime_importable()
+
+
+def fetch_error() -> str:
+    return _fetch_error
+
+
+def pocket_initialization_error() -> str:
+    """最近一次初始化失败说明。空字符串表示当前没有失败要报告。"""
+    return _init_error
+
+
+def begin_pocket_attempt() -> None:
+    """新的一轮或新的一次启动。上一轮的初始化失败不会阻止再试。"""
+    global _attempt_generation
+    _attempt_generation += 1
+
+
+def ensure_official_weights() -> bool:
+    """权重不在时，从官方 Hugging Face 仓库下载到 weights_dir()。
+
+    测试隔离时不下载。失败返回 False，不抛异常，也不把组件标成关闭。
+    """
+    global _fetch_error
+    try:
+        if weights_available():
+            return True
+        if _test_isolation:
+            return False
+        from .fetch import fetch_official_weights
+
+        fetch_official_weights(weights_dir())
+    except Exception as exc:
+        _fetch_error = type(exc).__name__
+        return False
+    if not weights_available():
+        _fetch_error = _fetch_error or "incomplete"
+        return False
+    _fetch_error = ""
+    return True
+
+
+def initialize_pocket() -> bool:
+    """准备内建 Pocket：缺权重就下载，然后确认 MNN 能否导入。
+
+    成功返回 True。失败把原因写入 pocket_initialization_error()，返回 False，
+    供本轮改走云端教学。下一次 begin_pocket_attempt() 会再试。不抛异常。
+    """
+    global _init_error, _attempted_generation, _fetch_error
+    if _override_present():
+        _init_error = ""
+        return True
+    if _test_isolation:
+        return False
+    if real_runtime_ready():
+        _init_error = ""
+        _fetch_error = ""
+        return True
+    with _init_lock:
+        if real_runtime_ready():
+            _init_error = ""
+            return True
+        if _attempted_generation == _attempt_generation and _init_error:
+            return False
+        _attempted_generation = _attempt_generation
+        _fetch_error = ""
+        if not weights_available():
+            ensure_official_weights()
+        if not weights_available():
+            detail = _fetch_error or "missing"
+            _init_error = (
+                f"Pocket 初始化失败：官方权重尚未就绪（{detail}）。"
+                f"目标目录 {weights_dir()}。"
+                f"将从 {HF_REPO_URL} 再试。本轮教学仍走云端。"
+            )
+            return False
+        if not mnn_runtime_importable():
+            _init_error = (
+                "Pocket 初始化失败：官方权重已在本地，但当前进程无法 import MNN。"
+                "本轮教学仍走云端，下次仍会再试。"
+            )
+            return False
+        _init_error = ""
+        return True
+
+
+def report_pocket_initialization_failure() -> str:
+    """把初始化失败写到 stderr。没有失败时不做任何事。"""
+    if not _init_error:
+        return ""
+    print(_init_error, file=sys.stderr)
+    return _init_error
 
 
 def real_weights_loaded() -> bool:
@@ -151,54 +239,27 @@ def _override_present() -> bool:
 
 
 def pocket_logic_enabled() -> bool:
-    """是否运行 Pocket 逻辑（工具 / 压缩 / 起草）。
+    """本轮能否使用 Pocket 逻辑（工具 / 压缩 / 起草）。
 
     测试注入假后端即可启用逻辑，但 real_weights_loaded() 仍为 False。
-    生产路径：未显式关闭且官方权重与 MNN 运行时可用时默认开启。
-    显式 GEOTHINK_POCKET=0（及 false/off/no 等既有假值）强制关闭。
-    无权重或无法 import MNN 时自动关闭，走原云端教学路径。
+    产品路径没有关闭开关：先初始化官方权重和 MNN。初始化失败时返回 False，
+    调用方本轮改走云端，并应报告 pocket_initialization_error()。
     """
-    global _disabled_reason
-    if _override_present():
-        _disabled_reason = ""
-        return True
-    if pocket_forced_off() or not pocket_requested():
-        _disabled_reason = (
-            "已显式关闭 Pocket（GEOTHINK_POCKET=0 或 false/off/no 等），"
-            "即使权重和运行时可用也不会启用"
-        )
-        return False
-    if not weights_available():
-        _disabled_reason = (
-            f"未找到可用权重（查找目录：{weights_dir()}），已自动关闭 Pocket，走原云端教学路径。"
-            " 请从官方仓库合法下载后把路径设到 GEOTHINK_POCKET_WEIGHTS。"
-            f" 源：{HF_SOURCE_REPO} ；端侧权重：{HF_REPO_URL}"
-        )
-        return False
-    if not mnn_runtime_importable():
-        _disabled_reason = (
-            "已找到权重目录，但本环境无法 import MNN 运行时，已自动关闭 Pocket，走原云端教学路径"
-        )
-        return False
-    _disabled_reason = ""
-    return True
+    return initialize_pocket()
 
 
 def compression_enabled() -> bool:
     return pocket_logic_enabled() and compression_flag_on()
 
 
-def pocket_disabled_reason() -> str:
-    if pocket_logic_enabled():
-        return ""
-    return _disabled_reason or "Pocket 未启用"
-
-
 def reset_pocket_runtime() -> None:
-    """测试隔离：清掉加载标记与假后端。"""
-    global _real_weights_loaded, _disabled_reason
+    """测试清理：清掉加载标记、初始化记录与假后端。不改变测试隔离。"""
+    global _real_weights_loaded, _init_error, _fetch_error, _attempt_generation, _attempted_generation
     _real_weights_loaded = False
-    _disabled_reason = ""
+    _init_error = ""
+    _fetch_error = ""
+    _attempt_generation = 0
+    _attempted_generation = -1
     from .decide import set_pocket_override
 
     set_pocket_override(None)

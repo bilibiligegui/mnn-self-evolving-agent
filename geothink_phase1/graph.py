@@ -963,6 +963,38 @@ class TutorSession:
         self.graph = build_graph(self.checkpointer)
         self._started = False
         self._pocket_state = None
+        self._prepare_pocket()
+
+    def _detach_background(self, student_message: str, state: dict[str, Any] | None) -> None:
+        """在线回答已经准备好之后才启动后台复查，不等待它结束。"""
+        try:
+            from .pocket.background import detach_background_review
+
+            detach_background_review(
+                {
+                    "student_message": student_message,
+                    "cloud_calls_this_turn": (state or {}).get("cloud_calls_this_turn"),
+                    "selected_action": (state or {}).get("selected_action"),
+                }
+            )
+        except Exception:
+            return
+
+    def _prepare_pocket(self) -> bool:
+        """初始化内建 Pocket。失败只报告，不抛出，本轮改走教学图。"""
+        try:
+            from .pocket.settings import (
+                begin_pocket_attempt,
+                initialize_pocket,
+                report_pocket_initialization_failure,
+            )
+        except Exception:
+            return False
+        begin_pocket_attempt()
+        ready = initialize_pocket()
+        if not ready:
+            report_pocket_initialization_failure()
+        return ready
 
     def run_turn(self, student_message: str) -> TutorState:
         token = _run_ctx.set(
@@ -973,14 +1005,13 @@ class TutorSession:
             }
         )
         try:
-            # Pocket 短路径：工具/追问可跳过本轮云端。失败或 use_cloud 时仍走教学图（含 select_action）。
-            try:
-                from .pocket.runtime import persist_short_circuit, try_handle_user_message
-                from .pocket.settings import pocket_logic_enabled
-            except Exception:
-                pocket_on = False
-            else:
-                pocket_on = pocket_logic_enabled()
+            # Pocket 短路径：工具/追问可跳过本轮云端。初始化失败或 use_cloud 时仍走教学图（含 select_action）。
+            pocket_on = self._prepare_pocket()
+            if pocket_on:
+                try:
+                    from .pocket.runtime import persist_short_circuit, try_handle_user_message
+                except Exception:
+                    pocket_on = False
             if pocket_on:
                 if self._started:
                     try:
@@ -993,7 +1024,9 @@ class TutorSession:
                     prior = getattr(self, "_pocket_state", None)
                 handled = try_handle_user_message(student_message, prior_state=prior)
                 if handled is not None:
-                    return persist_short_circuit(self, handled)
+                    out = persist_short_circuit(self, handled)
+                    self._detach_background(student_message, out)
+                    return out
 
             if not self._started:
                 payload: dict[str, Any] = default_state(
@@ -1014,6 +1047,7 @@ class TutorSession:
                 payload,
                 config={"configurable": {"thread_id": self.thread_id}},
             )
+            self._detach_background(student_message, result)
             return result  # type: ignore[return-value]
         finally:
             _run_ctx.reset(token)
