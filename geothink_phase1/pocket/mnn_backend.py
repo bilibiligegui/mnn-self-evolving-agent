@@ -8,6 +8,8 @@ set_pocket_override 不得把 real_weights_loaded 置为 True。
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -324,6 +326,80 @@ def trial_infer(path: Path, prompt: str = "1+1=") -> dict[str, Any]:
     if not str(text).strip():
         return {"ok": False, "reason": "empty_inference", "output": ""}
     return {"ok": True, "reason": "", "output": str(text), "session": session}
+
+
+def interpret_probe_process(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+    """把试加载子进程的退出码收成失败原因。信号死亡不会冒充成功。"""
+    if returncode == 0:
+        text = (stdout or "").strip()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict) and "ok" in data:
+            return {
+                "ok": bool(data.get("ok")),
+                "reason": str(data.get("reason") or ""),
+                "output": str(data.get("output") or ""),
+            }
+        return {"ok": False, "reason": "trial_output_unreadable", "output": ""}
+    return {"ok": False, "reason": _probe_failure_reason(returncode, stderr), "output": ""}
+
+
+def _probe_failure_reason(returncode: int, stderr: str) -> str:
+    if returncode < 0:
+        signal_number = -returncode
+        exit_code = 128 + signal_number
+    elif returncode >= 128:
+        exit_code = returncode
+        signal_number = returncode - 128
+    else:
+        signal_number = 0
+        exit_code = returncode
+    tail = ""
+    for line in reversed((stderr or "").splitlines()):
+        if line.strip():
+            tail = line.strip()[:300]
+            break
+    if signal_number:
+        base = f"native_crash:signal_{signal_number}:exit_{exit_code}"
+    else:
+        base = f"trial_process_exit_{exit_code}"
+    if tail:
+        return base + ":" + tail
+    return base
+
+
+def probe_package(path: Path, prompt: str = "1+1=") -> dict[str, Any]:
+    """试加载一个目录。真实运行时放在子进程里，SIGSEGV 只算失败。
+
+    测试注入的会话没有原生崩溃，留在当前进程，方便切换逻辑继续拿到会话对象。
+    """
+    if _test_loader is not None:
+        trial = trial_infer(path, prompt=prompt)
+        return {key: trial.get(key) for key in ("ok", "reason", "output")}
+    return _probe_in_subprocess(Path(path), prompt)
+
+
+def _probe_in_subprocess(path: Path, prompt: str) -> dict[str, Any]:
+    code = (
+        "import json,sys\n"
+        "from pathlib import Path\n"
+        "from geothink_phase1.pocket.mnn_backend import trial_infer\n"
+        "result = trial_infer(Path(sys.argv[1]), prompt=sys.argv[2])\n"
+        "sys.stdout.write(json.dumps({k: result.get(k) for k in ('ok','reason','output')}, ensure_ascii=False))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(path), prompt],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "trial_timeout", "output": ""}
+    return interpret_probe_process(proc.returncode, proc.stdout or "", proc.stderr or "")
 
 
 def switch_live(path: Path, version_id: str) -> dict[str, Any]:

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .eval_heldout import METRICS
-from .mnn_backend import rollback_live, switch_live, trial_infer
+from .mnn_backend import probe_package, rollback_live, switch_live
 from .settings import ship_min_delta, ship_min_samples
 
 
@@ -47,7 +47,7 @@ def publish_candidate(candidate_dir: Path, report: dict[str, Any], *, version_id
     if not ok:
         return {"switched": False, "reason": reason}
     candidate_dir = Path(candidate_dir)
-    trial = trial_infer(candidate_dir)
+    trial = probe_package(candidate_dir)
     if not trial.get("ok"):
         return {"switched": False, "reason": "trial_failed:" + str(trial.get("reason") or "")}
     version = version_id or str(report.get("candidate_version") or candidate_dir.name)
