@@ -3,7 +3,7 @@ An experimental agent that uses MNN for local inference and explores how task fe
 
 # GeoThink 第一阶段：单轮教学助手
 
-按 `phase1-langgraph-design.md` 与 `phase1-prompts.md` 落地的终端对话入口。主助手、解题、验证三个角色默认走 DeepSeek，经统一入口 `generate(role, messages, prompt_version)`。日常教学路径不调用 Ollama。
+终端对话入口。主助手、解题、验证三个角色默认走 DeepSeek，经统一入口 `generate(role, messages, prompt_version)`。日常教学路径不调用 Ollama。
 
 认知诊断为可扩展混合入口。起步组合是 DINA + A-CDM 等权，可 `register_model` 按清单加路，键名和路数不写死。诊断用普通 Python，不走 `generate()`。结果写入 `state["diagnosis"]`（DiagnosisSummary），不进入 v1 模型输出，也不念给学生。
 
