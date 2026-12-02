@@ -1,0 +1,34 @@
+# Environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and local env
+.env
+.env.*
+*.pem
+secrets/
+
+# Official on-device weights (fetched at runtime from Hugging Face; do not commit)
+models/MNN-Pocket-0.3B-MNN/
+models/MNN-Pocket-0.3B-MNN.partial/
+models/MNN-Pocket-0.3B-MNN.bak/
+models/.mnn-so-backup/
+
+# Build artifacts
+native/build/
+*.so
+*.so.*
+*.o
+*.a
+generated_tools/**/harness
+
+# Runtime / eval artifacts (do not publish licensed or bulky datasets)
+logs/
+eval_public/data/
+eval_public/logs/
+eval_public/__pycache__/

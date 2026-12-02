@@ -1,0 +1,69 @@
+{
+  "name": "mul_plus",
+  "signature": "double mul_plus(double a, double b)",
+  "description": "返回乘积",
+  "cases": [
+    {
+      "args": [
+        2.0,
+        3.0
+      ],
+      "expected": 6.0,
+      "kind": "normal",
+      "id": ""
+    },
+    {
+      "args": [
+        3.0,
+        3.0
+      ],
+      "expected": 9.0,
+      "kind": "counter",
+      "id": ""
+    },
+    {
+      "args": [
+        0.0,
+        4.0
+      ],
+      "expected": 0.0,
+      "kind": "edge",
+      "id": ""
+    }
+  ],
+  "last_run": [
+    {
+      "ok": true,
+      "args": [
+        2.0,
+        3.0
+      ],
+      "expected": 6.0,
+      "got": 6,
+      "kind": "normal",
+      "stderr": ""
+    },
+    {
+      "ok": true,
+      "args": [
+        3.0,
+        3.0
+      ],
+      "expected": 9.0,
+      "got": 9,
+      "kind": "counter",
+      "stderr": ""
+    },
+    {
+      "ok": true,
+      "args": [
+        0.0,
+        4.0
+      ],
+      "expected": 0.0,
+      "got": 0,
+      "kind": "edge",
+      "stderr": ""
+    }
+  ]
+}
