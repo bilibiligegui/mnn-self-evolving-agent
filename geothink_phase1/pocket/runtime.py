@@ -1,0 +1,268 @@
+"""会话钩子：本地工具短路径。不覆盖 select_action。"""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from geothink_phase1.config import API_ERROR_RETRY_MESSAGE, PROMPT_VERSION
+from geothink_phase1.generate import generate
+from geothink_phase1.state import TutorState, default_state
+from geothink_phase1.parse import extract_json_object
+
+from .decide import PocketDecision, decide
+from .settings import pocket_logic_enabled
+from .tools import (
+    ToolExecution,
+    bind_arguments,
+    execute_tool,
+    find_tool,
+    format_tool_reply,
+)
+from .usage import UsageEvent, estimate_tokens, record
+
+_CALC_HINT_RE = re.compile(r"计算|求值|算一下|算一算")
+_ARITH_RE = re.compile(
+    r"[-+]?\d+(?:\.\d+)?(?:\s*[+\-*/×÷＊／^()]\s*[-+]?\d+(?:\.\d+)?)+"
+)
+_TEACH_CUE_RE = re.compile(r"三角形|提示|讲解|证明|面积比|同高|评分点|下一步")
+
+
+def recover_calc_expression(text: str) -> str | None:
+    """仅当用户明显在请求计算、且文本中有完整四则式时，补全小模型漏掉的参数。"""
+    if not text or _TEACH_CUE_RE.search(text):
+        return None
+    if not _CALC_HINT_RE.search(text):
+        return None
+    match = _ARITH_RE.search(text)
+    if not match:
+        return None
+    expr = (
+        match.group(0)
+        .replace("×", "*")
+        .replace("÷", "/")
+        .replace("＊", "*")
+        .replace("／", "/")
+        .strip()
+    )
+    return expr or None
+
+
+
+
+def _context_from_state(state: dict[str, Any] | None, student_message: str) -> dict[str, Any]:
+    visible = list((state or {}).get("visible_messages") or [])
+    recent_lines = []
+    for item in visible[-6:]:
+        role = "学生" if item.get("role") == "student" else "老师"
+        recent_lines.append(f"{role}：{item.get('content') or ''}")
+    return {
+        "recent_text": "\n".join(recent_lines),
+        "student_message": student_message,
+        "visible_messages": visible,
+    }
+
+
+def _append_visible(state: dict[str, Any], student_message: str, reply: str) -> list[dict[str, Any]]:
+    visible = list(state.get("visible_messages") or [])
+    visible.append({"role": "student", "content": student_message})
+    visible.append({"role": "tutor", "content": reply})
+    return visible
+
+
+def _needs_cloud_explanation(decision: PocketDecision, execution: ToolExecution) -> bool:
+    if decision.present_directly is False:
+        return True
+    if not execution.present_directly:
+        return True
+    return False
+
+
+def _explain_with_cloud(student_message: str, tool_name: str, reply_body: str, result: Any) -> tuple[str, int]:
+    """把已取得的工具结果交给云端解释，不再次调用工具。无密钥时不伪造回复，退回模板。"""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "根据已取得的工具结果回答学生。不要改动工具给出的数值，不要再发明一次计算。"
+                "不要输出诊断内部字段。尽量简短。若你输出 JSON，请包含键「给学生的说明」。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"学生原话：{student_message}\n"
+                f"已调用工具：{tool_name}\n"
+                f"工具结果：{result}\n"
+                f"可直接展示的模板：{reply_body}"
+            ),
+        },
+    ]
+    started = time.perf_counter()
+    gen = generate("tutor", messages, PROMPT_VERSION)
+    elapsed = int((time.perf_counter() - started) * 1000)
+    in_tok = estimate_tokens("".join(m["content"] for m in messages))
+    out_tok = estimate_tokens(gen.get("content") or "")
+    record(
+        UsageEvent(
+            kind="cloud_generate",
+            role="pocket.explain",
+            elapsed_ms=int(gen.get("elapsed_ms") or elapsed),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            ok=bool(gen.get("ok")),
+            note=gen.get("error") or "",
+        )
+    )
+    if not gen.get("ok") or not gen.get("content"):
+        # 无密钥或失败：不伪造云端回复，使用已有模板
+        return reply_body, 1
+    text = gen["content"]
+    obj = extract_json_object(text)
+    if isinstance(obj, dict) and (obj.get("给学生的说明") or obj.get("reply")):
+        return str(obj.get("给学生的说明") or obj.get("reply")), 1
+    return text.strip(), 1
+
+
+def try_handle_user_message(
+    student_message: str,
+    *,
+    prior_state: dict[str, Any] | None = None,
+    confirmed: bool = False,
+) -> TutorState | None:
+    """若 Pocket 能在本地处理本轮（工具或追问），返回新状态；否则返回 None，由教学图继续（含 select_action）。"""
+    if not pocket_logic_enabled():
+        return None
+    ctx = _context_from_state(prior_state, student_message)
+    decision = decide(student_message, ctx)
+    recovered = recover_calc_expression(student_message)
+    # 只补全已经是 call_tool（或缺表达式的 clarify）所漏掉的 expression。
+    # 不得把 use_cloud 改写成 call_tool；parse 失败或 fallback_to_cloud 时也不得用启发式兜成本地计算。
+    if recovered and decision.parse_ok and not decision.fallback_to_cloud:
+        if decision.kind == "call_tool":
+            args = dict(decision.arguments or {})
+            if not args.get("expression"):
+                args["expression"] = recovered
+                decision.arguments = args
+        elif decision.kind == "clarify":
+            args = dict(decision.arguments or {})
+            missing = list(decision.missing or [])
+            needs_expr = (not args.get("expression")) and (
+                (not missing) or any(item in {"expression", "表达式", "expr"} for item in missing)
+            )
+            if needs_expr:
+                args["expression"] = recovered
+                decision.arguments = args
+                decision.kind = "call_tool"
+                decision.tool = decision.tool or "evaluate_expression"
+                if decision.present_directly is None:
+                    decision.present_directly = True
+
+    if decision.kind == "use_cloud" or decision.fallback_to_cloud or not decision.parse_ok:
+        record(
+            UsageEvent(
+                kind="pocket",
+                role="route",
+                skipped_cloud=False,
+                ok=True,
+                note=decision.reason or "use_cloud",
+            )
+        )
+        return None
+    if decision.kind == "clarify":
+        reply = decision.question or "请补充计算所需的表达式或必要参数。"
+        state = dict(prior_state or default_state(student_message=student_message))
+        state["student_message"] = student_message
+        state["reply_text"] = reply
+        state["api_error"] = None
+        state["selected_action"] = None  # 不覆盖教学动作
+        state["visible_messages"] = _append_visible(state, student_message, reply)
+        record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="clarify"))
+        return state  # type: ignore[return-value]
+
+    # call_tool
+    spec = find_tool(decision.tool)
+    if spec is None:
+        record(UsageEvent(kind="pocket", role="route", ok=False, note="unknown_tool", skipped_cloud=False))
+        return None  # 工具名不存在，沿用云端路径
+    bound, err = bind_arguments(spec, decision.arguments)
+    if err and err.startswith("missing:"):
+        missing = err.split(":", 1)[1].split(",")
+        reply = f"请补充以下参数后再试：{', '.join(missing)}。"
+        state = dict(prior_state or default_state(student_message=student_message))
+        state["student_message"] = student_message
+        state["reply_text"] = reply
+        state["api_error"] = None
+        state["selected_action"] = None
+        state["visible_messages"] = _append_visible(state, student_message, reply)
+        record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="missing_args"))
+        return state  # type: ignore[return-value]
+    if err or bound is None:
+        record(UsageEvent(kind="pocket", role="route", ok=False, note=f"invalid_args:{err}", skipped_cloud=False))
+        return None
+
+    execution = execute_tool(spec, bound, confirmed=confirmed)
+    record(
+        UsageEvent(
+            kind="tool",
+            role=spec.name,
+            elapsed_ms=execution.elapsed_ms,
+            ok=execution.ok,
+            skipped_cloud=execution.ok and not _needs_cloud_explanation(decision, execution),
+            note=execution.error or "",
+        )
+    )
+    if execution.status_unknown and execution.timed_out:
+        reply = format_tool_reply(spec, execution)
+        state = dict(prior_state or default_state(student_message=student_message))
+        state["student_message"] = student_message
+        state["reply_text"] = reply
+        state["api_error"] = None
+        state["selected_action"] = None
+        state["visible_messages"] = _append_visible(state, student_message, reply)
+        # 不把同一调用交给云端重试，以免重复执行
+        return state  # type: ignore[return-value]
+    if not execution.ok:
+        # 执行失败：沿用云端路径，但调用方不得在未核实前对副作用工具重试
+        return None
+
+    reply = format_tool_reply(spec, execution)
+    cloud_calls = 0
+    if _needs_cloud_explanation(decision, execution):
+        reply, cloud_calls = _explain_with_cloud(student_message, spec.name, reply, execution.result)
+    else:
+        record(UsageEvent(kind="pocket", role="present", skipped_cloud=True, ok=True, note="direct_template"))
+
+    state = dict(prior_state or default_state(student_message=student_message))
+    state["student_message"] = student_message
+    state["reply_text"] = reply
+    state["api_error"] = None if reply else API_ERROR_RETRY_MESSAGE
+    state["selected_action"] = None
+    state["visible_messages"] = _append_visible(state, student_message, reply)
+    state["pocket_tool_results"] = execution.result  # type: ignore[typeddict-item]
+    if cloud_calls == 0:
+        pass
+    return state  # type: ignore[return-value]
+
+
+def persist_short_circuit(session: Any, state: TutorState) -> TutorState:
+    """把短路径结果写回会话：尚未启动图则暂存；已启动则 update_state，避免丢掉可见历史。"""
+    session._pocket_state = state
+    if getattr(session, "_started", False):
+        config = {"configurable": {"thread_id": session.thread_id}}
+        try:
+            session.graph.update_state(
+                config,
+                {
+                    "student_message": state.get("student_message") or "",
+                    "visible_messages": list(state.get("visible_messages") or []),
+                    "reply_text": state.get("reply_text") or "",
+                    "api_error": state.get("api_error"),
+                    "selected_action": None,
+                },
+            )
+            return session.graph.get_state(config).values
+        except Exception:
+            return state
+    return state

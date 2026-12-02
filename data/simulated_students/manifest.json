@@ -1,0 +1,413 @@
+{
+  "simulated": true,
+  "created": "2026-12-02",
+  "created_timezone": "Asia/Shanghai",
+  "purpose": "供 GeoThink 修改 v2「交互式认知诊断」后续试用与夹具编写：在黄金题上覆盖主要对话情形。只是一小组成套模拟对话，不是题库，也不是验收金标准。",
+  "prohibitions": [
+    "不得用于比较混合器优劣，也不得用于模型排名或模型对比。",
+    "不得用于声称教学效果、推荐效果或学习路径已经验证或验收。",
+    "这是模拟数据，不是真实学生，不得当作真实学情或真实测评结果。",
+    "未使用 Junyi、DataShop 或其他需登录/受限的真实数据集，也未做爬取。"
+  ],
+  "item": {
+    "item_id": "golden_ade_area_175",
+    "stem": "△ABC 的面积为 175，D 在 AB 上，E 在 AC 上，AD:DB＝2:3，AE:EC＝3:4，求 △ADE 的面积。",
+    "correct_relations_for_authors": [
+      "AD/AB＝2/5，AE/AC＝3/7",
+      "△ADC 与 △ABC 同高，面积比为 2/5",
+      "△ADE 与 △ADC 同高，面积比为 3/7",
+      "ADE 与 ABC 的面积比为 6/35，ADE 面积为 30",
+      "2/5 不得说成 ADE/ABC，3/7 不得说成 ADE/ABC"
+    ],
+    "skills": [
+      {
+        "id": "K1",
+        "name": "分段比转整边比",
+        "examples": "2:3 → 2/5，3:4 → 3/7"
+      },
+      {
+        "id": "K2",
+        "name": "同高时面积比等于底边比"
+      }
+    ],
+    "prerequisite": "先 K1，再 K2",
+    "scoring_points": [
+      {
+        "id": "S1",
+        "skills": [
+          "K1"
+        ],
+        "prompt": "已知 AD:DB＝2:3，写出 AD/AB。不涉及面积。",
+        "correct": "2/5",
+        "wrong_examples": [
+          "2:3",
+          "2/3"
+        ]
+      },
+      {
+        "id": "S1′",
+        "ascii_alias": "S1'",
+        "skills": [
+          "K1"
+        ],
+        "prompt": "已知 AE:EC＝3:4，写出 AE/AC。不涉及面积。",
+        "correct": "3/7",
+        "wrong_examples": [
+          "3:4",
+          "3/4"
+        ]
+      },
+      {
+        "id": "S2",
+        "skills": [
+          "K2"
+        ],
+        "prompt": "已给 AD/AB＝2/5，且说明 △ADC 与 △ABC 同高。问面积比及理由。不再要求从 2:3 重推 2/5。",
+        "correct": "面积比为 2/5，且理由落到「同高，所以面积比等于底边比」",
+        "wrong_examples": [
+          "只重复 2/5、说不出同高",
+          "把对象绑成 ADE 与 ABC"
+        ]
+      },
+      {
+        "id": "S2′",
+        "ascii_alias": "S2'",
+        "skills": [
+          "K2"
+        ],
+        "prompt": "已给 AE/AC＝3/7，且说明 △ADE 与 △ADC 同高。问面积比及理由。",
+        "correct": "面积比为 3/7，理由落到同高"
+      },
+      {
+        "id": "C1",
+        "skills": [
+          "K1",
+          "K2"
+        ],
+        "prompt": "从分段比推得同高两三角形面积比，并说明理由（例如由 AD:DB 得到 △ADC 与 △ABC 的面积比）。",
+        "correct": "须同时写出正确整边比，并正确安到那一对三角形"
+      }
+    ]
+  },
+  "n_students": 10,
+  "n_student_turns": 22,
+  "n_key_student_turns": 14,
+  "n_tutor_utterances": 22,
+  "student_ids": [
+    "student_01",
+    "student_02",
+    "student_03",
+    "student_04",
+    "student_05",
+    "student_06",
+    "student_07",
+    "student_08",
+    "student_09",
+    "student_10"
+  ],
+  "coverage": [
+    {
+      "student_id": "student_01",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "insufficient_evidence_wont"
+      ],
+      "primary_situations_zh": [
+        "证据不足时说「不会」"
+      ],
+      "scoring_points_seen": [],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_02",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "k1_error_s1"
+      ],
+      "primary_situations_zh": [
+        "K1 答错（把 AD/AB 写成 2/3）"
+      ],
+      "scoring_points_seen": [
+        "S1"
+      ],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_03",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "k1_correct_asks_next"
+      ],
+      "primary_situations_zh": [
+        "K1 答对后问「下一步呢？」",
+        "S1 答对且 K2 尚未诊断"
+      ],
+      "scoring_points_seen": [
+        "S1"
+      ],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_04",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "post_solution_claimed_understood"
+      ],
+      "primary_situations_zh": [
+        "详解后说「我懂了」"
+      ],
+      "scoring_points_seen": [],
+      "exclusion_reasons_seen": [
+        "详解后声称懂了"
+      ]
+    },
+    {
+      "student_id": "student_05",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "post_solution_restatement"
+      ],
+      "primary_situations_zh": [
+        "详解后复述 2/5"
+      ],
+      "scoring_points_seen": [],
+      "exclusion_reasons_seen": [
+        "复述"
+      ]
+    },
+    {
+      "student_id": "student_06",
+      "n_student_turns": 3,
+      "primary_scenario_tags": [
+        "hints_only_then_explore"
+      ],
+      "primary_situations_zh": [
+        "已确认只要提示后继续探索"
+      ],
+      "scoring_points_seen": [],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_07",
+      "n_student_turns": 3,
+      "primary_scenario_tags": [
+        "two_probes_still_no_evidence"
+      ],
+      "primary_situations_zh": [
+        "连续两轮诊断追问后仍无线索"
+      ],
+      "scoring_points_seen": [],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_08",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "hinted_same_height_then_ratio"
+      ],
+      "primary_situations_zh": [
+        "已提示同高法则后再说出 2/5"
+      ],
+      "scoring_points_seen": [
+        "S1",
+        "S2"
+      ],
+      "exclusion_reasons_seen": [
+        "已提示"
+      ]
+    },
+    {
+      "student_id": "student_09",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "c1_wrong_binding"
+      ],
+      "primary_situations_zh": [
+        "只有综合步骤答错、尚无单技能可识别证据"
+      ],
+      "scoring_points_seen": [
+        "C1"
+      ],
+      "exclusion_reasons_seen": []
+    },
+    {
+      "student_id": "student_10",
+      "n_student_turns": 2,
+      "primary_scenario_tags": [
+        "s1p_error_ae_ac"
+      ],
+      "primary_situations_zh": [
+        "S1′ 答错（把 AE/AC 写成 3/4）"
+      ],
+      "scoring_points_seen": [
+        "S1′"
+      ],
+      "exclusion_reasons_seen": []
+    }
+  ],
+  "scenario_catalog": [
+    {
+      "tag": "insufficient_evidence_wont",
+      "zh": "证据不足时说「不会」",
+      "required": true
+    },
+    {
+      "tag": "k1_error_s1",
+      "zh": "K1 答错（把 AD/AB 写成 2/3）",
+      "required": true
+    },
+    {
+      "tag": "k1_correct_asks_next",
+      "zh": "K1 答对后问「下一步呢？」",
+      "required": true
+    },
+    {
+      "tag": "post_solution_claimed_understood",
+      "zh": "详解后说「我懂了」",
+      "required": true
+    },
+    {
+      "tag": "post_solution_restatement",
+      "zh": "详解后复述 2/5",
+      "required": true
+    },
+    {
+      "tag": "hints_only_then_explore",
+      "zh": "已确认只要提示后继续探索",
+      "required": true
+    },
+    {
+      "tag": "two_probes_still_no_evidence",
+      "zh": "连续两轮诊断追问后仍无线索",
+      "required": true
+    },
+    {
+      "tag": "hinted_same_height_then_ratio",
+      "zh": "已提示同高法则后再说出 2/5",
+      "required": true
+    },
+    {
+      "tag": "c1_wrong_binding",
+      "zh": "只有综合步骤答错、尚无单技能可识别证据（错误绑定三角形对）",
+      "required": true
+    },
+    {
+      "tag": "s1p_error_ae_ac",
+      "zh": "S1′ 答错（把 AE/AC 写成 3/4）",
+      "required": false
+    }
+  ],
+  "schema_fields": [
+    "simulated",
+    "student_id",
+    "turn",
+    "student_utterance",
+    "scoring_point",
+    "scenario_tag",
+    "item_id",
+    "skill_focus",
+    "diagnosable",
+    "exclusion_reason",
+    "prior_tutor_utterance",
+    "notes",
+    "attempt_correct",
+    "is_key_turn"
+  ],
+  "schema": [
+    {
+      "name": "simulated",
+      "type": "bool",
+      "required": true,
+      "description": "恒为 true，标明本条为模拟数据。"
+    },
+    {
+      "name": "student_id",
+      "type": "string",
+      "required": true,
+      "description": "模拟学生编号，如 student_01。不是真实姓名。"
+    },
+    {
+      "name": "turn",
+      "type": "integer",
+      "required": true,
+      "description": "该学生对话中的学生轮次，从 1 起计（只计学生发言）。"
+    },
+    {
+      "name": "student_utterance",
+      "type": "string",
+      "required": true,
+      "description": "学生原话（中文）。conversations.json 中同时提供 utterance。"
+    },
+    {
+      "name": "scoring_point",
+      "type": "string | null",
+      "required": true,
+      "description": "本轮对应评分点：S1 / S1′ / S2 / S2′ / C1；非作答或不可明确对应时为 null。ASCII 的 S1'、S2' 与 S1′、S2′ 同义。"
+    },
+    {
+      "name": "scenario_tag",
+      "type": "string",
+      "required": true,
+      "description": "该条所属情形标签，见 README 与 scenario_catalog。"
+    },
+    {
+      "name": "item_id",
+      "type": "string",
+      "required": false,
+      "description": "黄金题标识，本批均为 golden_ade_area_175。"
+    },
+    {
+      "name": "skill_focus",
+      "type": "string",
+      "required": false,
+      "description": "K1 / K2 / both / none。"
+    },
+    {
+      "name": "diagnosable",
+      "type": "bool",
+      "required": false,
+      "description": "本轮是否可作为独立、判分明确的诊断证据进入 diagnose。"
+    },
+    {
+      "name": "exclusion_reason",
+      "type": "string",
+      "required": false,
+      "description": "被排除出诊断时的原因码：详解后声称懂了 / 复述 / 已提示；否则为空字符串。"
+    },
+    {
+      "name": "prior_tutor_utterance",
+      "type": "string",
+      "required": false,
+      "description": "本轮学生发言之前的教师可见中文话语，便于独立阅读该轮。"
+    },
+    {
+      "name": "notes",
+      "type": "string",
+      "required": false,
+      "description": "写给夹具作者的说明，不是学生可见正文。"
+    },
+    {
+      "name": "attempt_correct",
+      "type": "bool | null",
+      "required": false,
+      "description": "若本轮是可对照评分点的作答，则为 true/false；已提示、复述、未作答等为 null。"
+    },
+    {
+      "name": "is_key_turn",
+      "type": "bool",
+      "required": false,
+      "description": "是否为该情形的关键学生轮次。"
+    }
+  ],
+  "files": [
+    "README.md",
+    "manifest.json",
+    "conversations.jsonl",
+    "conversations.json"
+  ],
+  "notes_for_users": [
+    "tutor 话语仅为对话上下文，不是修改 v2 的金标准回复，也不是用例 1–13 的替代。",
+    "学生可见与教师可见正文均为中文，不含模型名、概率、mixed_prediction、证据计数或内部字段名。",
+    "针对性提示轮次未泄露 6/35 或 30；仅在学生明确要求完整解答后的讲解中出现最终数值。"
+  ]
+}

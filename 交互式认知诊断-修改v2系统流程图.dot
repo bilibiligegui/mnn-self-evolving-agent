@@ -1,0 +1,125 @@
+digraph V2 {
+  graph [
+    rankdir=TB
+    bgcolor=white
+    fontname="Noto Sans CJK SC"
+    fontsize=22
+    fontcolor="#1F2933"
+    labelloc=t
+    label="GeoThink 修改 v2 系统流程：交互式认知诊断"
+    pad=0.6
+    ranksep=0.65
+    nodesep=0.55
+    splines=true
+    newrank=true
+    margin=0.35
+  ]
+
+  node [
+    fontname="Noto Sans CJK SC"
+    fontsize=13
+    fontcolor="#1F2933"
+    color="#5B6B8C"
+    penwidth=1.2
+    style="filled,rounded"
+    fillcolor="#E8EEF7"
+    shape=box
+    margin="0.18,0.12"
+  ]
+  edge [
+    fontname="Noto Sans CJK SC"
+    fontsize=11
+    fontcolor="#334155"
+    color="#5B6B8C"
+    arrowsize=0.75
+    penwidth=1.1
+  ]
+
+  start [shape=ellipse, style=filled, fillcolor="#D6EAF8", label="学生发言", group=main]
+  ingest [label="读入本轮", group=main]
+  unclear [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.5, height=1.2, margin="0.05,0.04", label="题意或图形\n清楚？", group=main]
+
+  subgraph cluster_unclear {
+    graph [label="题意不清时", fontname="Noto Sans CJK SC", fontsize=12, fontcolor="#475569", style="rounded", color="#C5D0DE", penwidth=1, margin=18]
+    clarify [label="条件澄清：动作是「追问」"]
+    cap1 [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.5, height=1.2, margin="0.05,0.04", label="连续追问是否\n已满两次？"]
+    offer [label="给可用例题，\n或请学生粘贴条件"]
+    clarify -> cap1
+    cap1 -> offer [label="是"]
+  }
+
+  collect [label="收集可评分作答", group=main]
+  score [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.7, height=1.3, margin="0.05,0.04", label="独立、判分明确，\n且应进诊断？", group=main]
+  diag [fillcolor="#EDE7F6", label="diagnose：等权 DINA + A-CDM\n更新估计、证据、可识别缺口"]
+  skip [label="记排除原因，不更新诊断\n（「我懂了」、复述等不进诊断）"]
+
+  decide [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.5, height=1.2, margin="0.05,0.04", label="每轮只选\n一个动作", group=main]
+  wantfull [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.5, height=1.2, margin="0.05,0.04", label="学生明确要求\n完整解答？", group=main]
+
+  actFull [fillcolor="#DDEEE4", label="动作：完整解答"]
+  ev [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.6, height=1.2, margin="0.05,0.04", label="相关技能的\n证据状态", group=main]
+
+  how [shape=diamond, style=filled, fillcolor="#F8F1E3", width=2.4, height=1.15, margin="0.05,0.04", label="如何收集证据"]
+  askObj [label="追问比较对象"]
+  s1 [label="发出 S1 或 S1′\n只考分段比"]
+  s2 [label="发出 S2 或 S2′\n只考同高面积比"]
+  hint0 [fillcolor="#DDEEE4", label="停止追问\n回到普通下一步提示\n不得写成未掌握"]
+
+  actAsk [fillcolor="#E3EDF8", label="动作：追问\n写入「给学生的说明」\n不进解题节点"]
+  rec [fillcolor="#DDEEE4", label="动作：下一步提示\n先补 K1，再补 K2\n可用同一图上的单技能练习"]
+  hint [fillcolor="#DDEEE4", label="动作：普通下一步提示"]
+
+  solver [label="解题节点起草"]
+  draft [label="起草，可选验证与一次返工", group=main]
+  final [shape=ellipse, style=filled, fillcolor="#D6EAF8", label="定稿发出：只把最终学生可见正文写入历史"]
+
+  note [shape=plaintext, fontsize=12, fontcolor="#475569", label="说明：不按混合分数自动换题；无独立证据不得声称掌握，也不得跳过引导。\n线上混合器仍是等权 DINA + A-CDM；v1 对外字段和用例 1–13 金标准不改。"]
+
+  start -> ingest [weight=20]
+  ingest -> unclear [weight=20]
+
+  unclear -> clarify [label="否", weight=1]
+  unclear -> collect [label="是", weight=20]
+
+  cap1 -> draft [label="否", constraint=false]
+  offer -> draft [constraint=false]
+
+  collect -> score [weight=20]
+  score -> diag [xlabel="是", weight=5]
+  score -> skip [label="否"]
+  diag -> decide [weight=10]
+  skip -> decide [weight=10]
+
+  decide -> wantfull [weight=20]
+  wantfull -> actFull [label="是"]
+  wantfull -> ev [label="否", weight=20]
+
+  ev -> rec [label="可识别错答：\n已确认缺口"]
+  ev -> hint [label="可识别正确，\n或普通辅导"]
+  ev -> how [label="尚无证据，\n或只有复合证据"]
+
+  how -> hint0 [label="连续追问两次\n仍未识别"]
+  how -> askObj [label="对象含糊"]
+  how -> s1 [label="K1 尚无可识别证据"]
+  how -> s2 [label="K1 已对、K2 尚未识别"]
+
+  askObj -> actAsk
+  s1 -> actAsk
+  s2 -> actAsk
+
+  actFull -> solver
+  rec -> solver
+  hint -> solver
+  hint0 -> solver
+
+  actAsk -> draft [weight=4]
+  solver -> draft [weight=10]
+  draft -> final [weight=20]
+  final -> note [style=invis, weight=20]
+
+  {rank=same; diag; skip}
+  {rank=same; actFull; ev}
+  {rank=same; rec; hint; how}
+  {rank=same; hint0; askObj; s1; s2}
+  {rank=same; actAsk; solver}
+}
