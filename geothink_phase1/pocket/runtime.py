@@ -162,6 +162,12 @@ def try_handle_user_message(
         if decision.kind == "call_tool":
             args = dict(decision.arguments or {})
             if not args.get("expression"):
+                _record_argument_correction(
+                    decision,
+                    recovered,
+                    student_message,
+                    thread_id=str((prior_state or {}).get("thread_id") or ""),
+                )
                 args["expression"] = recovered
                 decision.arguments = args
         elif decision.kind == "clarify":
@@ -171,6 +177,7 @@ def try_handle_user_message(
                 (not missing) or any(item in {"expression", "表达式", "expr"} for item in missing)
             )
             if needs_expr:
+                _record_argument_correction(decision, recovered, student_message, thread_id=str((prior_state or {}).get("thread_id") or ""))
                 args["expression"] = recovered
                 decision.arguments = args
                 decision.kind = "call_tool"
@@ -178,6 +185,14 @@ def try_handle_user_message(
                 if decision.present_directly is None:
                     decision.present_directly = True
 
+    thread_id = str((prior_state or {}).get("thread_id") or "")
+    if decision.kind == "use_cloud" and decision.parse_ok and not decision.fallback_to_cloud:
+        try:
+            from .background import note_cloud_demand
+
+            note_cloud_demand(student_message, thread_id=thread_id)
+        except Exception:
+            pass
     if decision.kind == "use_cloud" or decision.fallback_to_cloud or not decision.parse_ok:
         record(
             UsageEvent(
@@ -212,7 +227,16 @@ def try_handle_user_message(
         record(UsageEvent(kind="pocket", role="route", ok=False, note=f"cpp_{status}", skipped_cloud=False))
         from .background import note_missing_tool
 
-        note_missing_tool(decision.tool or "", student_message)
+        try:
+            note_missing_tool(
+                decision.tool or "",
+                student_message,
+                arguments=dict(decision.arguments or {}),
+                thread_id=thread_id,
+            )
+        except Exception:
+            pass
+        _maybe_record_wrong_tool(decision, student_message, thread_id=thread_id, recovered=recovered)
         return None
     required = [key for key, meta in spec.parameters.items() if meta.get("required")]
     provided = []
@@ -311,6 +335,61 @@ def try_handle_user_message(
     state["pocket_tool_results"] = execution.result  # type: ignore[typeddict-item]
     state["cloud_calls_this_turn"] = cloud_calls  # type: ignore[typeddict-item]
     return state  # type: ignore[return-value]
+
+
+def _record_argument_correction(decision: PocketDecision, expression: str, student_message: str, *, thread_id: str) -> None:
+    """模型漏了表达式，独立抽取器能补上。只记样本，不改变已经决定的工具路径。"""
+    try:
+        from .learning import record_verified_sample
+
+        record_verified_sample(
+            kind="tool_error",
+            task_type="tool_arguments",
+            task_family="arithmetic_expression",
+            session_id=thread_id,
+            inputs={"student_message": student_message},
+            model_output={"tool": decision.tool, "arguments": dict(decision.arguments or {})},
+            target_output={"tool": "evaluate_expression", "arguments": {"expression": expression}},
+            verification_basis="recover_calc_expression",
+            verified_by="recover_calc_expression",
+            payload={
+                "student_message": student_message,
+                "model_tool": decision.tool,
+                "model_arguments": dict(decision.arguments or {}),
+                "expression": expression,
+            },
+            schedule=False,
+        )
+    except Exception:
+        return
+
+
+def _maybe_record_wrong_tool(decision: PocketDecision, student_message: str, *, thread_id: str, recovered: str | None) -> None:
+    """选了不存在的工具，但原话其实是已注册计算。在线路径仍然回教学图。"""
+    if not recovered or decision.tool == "evaluate_expression":
+        return
+    try:
+        from .learning import record_verified_sample
+
+        record_verified_sample(
+            kind="tool_error",
+            task_type="tool_choice",
+            task_family="arithmetic_expression",
+            session_id=thread_id,
+            inputs={"student_message": student_message, "registered": ["evaluate_expression"]},
+            model_output={"tool": decision.tool, "arguments": dict(decision.arguments or {})},
+            target_output={"tool": "evaluate_expression", "arguments": {"expression": recovered}},
+            verification_basis="recover_calc_expression",
+            verified_by="recover_calc_expression",
+            payload={
+                "student_message": student_message,
+                "model_tool": decision.tool,
+                "expression": recovered,
+            },
+            schedule=False,
+        )
+    except Exception:
+        return
 
 
 def persist_short_circuit(session: Any, state: TutorState) -> TutorState:

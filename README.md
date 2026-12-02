@@ -80,3 +80,15 @@ pip install -r requirements.txt
 ```bash
 ./venv/bin/python -m pytest
 ```
+
+工具生成、训练、评测、切换和回滚也可以单独跑。对话里的新工具仍然从 `TutorSession.run_turn` 进入后台，不从命令行绕过教学路径。
+
+```bash
+python -m geothink_phase1.pocket.cli generate-tool
+python -m geothink_phase1.pocket.cli train --snapshot logs/pocket_state/train_snapshots/<version> --output /tmp/pocket-train
+python -m geothink_phase1.pocket.cli eval --candidate /tmp/pocket-train/mnn --report /tmp/pocket-eval.json
+python -m geothink_phase1.pocket.cli deploy --candidate /tmp/pocket-train/mnn --report /tmp/pocket-eval.json
+python -m geothink_phase1.pocket.cli rollback
+```
+
+微调依赖在 `requirements-train.txt`，不是对话运行所必需的。可训练权重来自 https://huggingface.co/taobao-mnn/MNN-Pocket-0.3B 。`models/MNN-Pocket-0.3B-MNN/` 里的 INT4 包只用于在线推理，不能改名当成训练结果。导出需要 MNN 的 `llmexport.py`，用 `GEOTHINK_MNN_EXPORT` 指向它。

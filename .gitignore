@@ -15,6 +15,11 @@ secrets/
 
 # Official on-device weights (fetched at runtime from Hugging Face; do not commit)
 models/MNN-Pocket-0.3B-MNN/
+models/MNN-Pocket-0.3B/
+models/pocket_versions/
+
+# Candidate compile work and sandbox binaries
+pocket_work/
 models/MNN-Pocket-0.3B-MNN.partial/
 models/MNN-Pocket-0.3B-MNN.bak/
 models/.mnn-so-backup/

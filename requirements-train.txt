@@ -1,0 +1,8 @@
+# Optional. The dialogue runtime does not need these.
+# Used only by: python -m geothink_phase1.pocket.cli train
+torch
+transformers>=4.51
+peft
+accelerate
+safetensors
+huggingface_hub
