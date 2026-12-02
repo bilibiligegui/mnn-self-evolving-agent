@@ -445,6 +445,32 @@ def test_probe_accepts_json_with_trailing_runtime_logs():
     assert failed["reason"] == "empty_inference"
 
 
+def test_probe_subprocess_keeps_json_when_logs_are_not_utf8(tmp_path, monkeypatch):
+    reset_sessions()
+    from geothink_phase1.pocket import mnn_backend
+
+    payload = '{"ok": true, "reason": "", "output": "2"}'.encode("utf-8") + b"\xff\xfe"
+
+    def _run(argv, **kwargs):
+        assert kwargs.get("text") is False
+        return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr=b"\xfflog")
+
+    monkeypatch.setattr(mnn_backend.subprocess, "run", _run)
+    parsed = probe_package(tmp_path / "pkg")
+    assert parsed == {"ok": True, "reason": "", "output": "2"}
+
+    def _crash(argv, **kwargs):
+        assert kwargs.get("text") is False
+        return subprocess.CompletedProcess(argv, -11, stdout=b"\xff", stderr=b"bad \xff weight")
+
+    monkeypatch.setattr(mnn_backend.subprocess, "run", _crash)
+    crashed = probe_package(tmp_path / "pkg")
+    assert crashed["ok"] is False
+    assert crashed["reason"] != "trial_output_unreadable"
+    assert "native_crash:signal_11" in crashed["reason"]
+    assert "weight" in crashed["reason"]
+
+
 def test_probe_rejects_unreadable_stdout():
     for stdout in (
         "",
@@ -483,9 +509,12 @@ def test_sigsegv_is_a_failed_probe_and_eval_still_writes_a_report(tmp_path, monk
     reset_sessions()
     from geothink_phase1.pocket import mnn_backend
 
+    real_run = subprocess.run
+
     def _run(argv, **kwargs):
+        if not (len(argv) > 2 and "trial_infer" in str(argv[2])):
+            return real_run(argv, **kwargs)
         assert argv[0] == sys.executable
-        assert "trial_infer" in argv[2]
         assert kwargs.get("check") is False
         return subprocess.CompletedProcess(
             argv,
@@ -499,15 +528,49 @@ def test_sigsegv_is_a_failed_probe_and_eval_still_writes_a_report(tmp_path, monk
     assert probed["ok"] is False
     assert "exit_139" in probed["reason"]
 
-    candidate = tmp_path / "truncated"
-    candidate.mkdir()
-    (candidate / "llm.mnn.weight").write_bytes(b"\0" * 545280)
+    from geothink_phase1.pocket.eval_heldout import evaluate_loaded_models
+
+    def _structural(path: Path) -> None:
+        path.mkdir()
+        (path / "config.json").write_text(
+            json.dumps(
+                {
+                    "llm_model": "llm.mnn",
+                    "llm_weight": "llm.mnn.weight",
+                    "tokenizer_file": "tokenizer.mtok",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (path / "llm_config.json").write_text(
+            json.dumps({"hidden_size": 896, "layer_nums": 28}),
+            encoding="utf-8",
+        )
+        (path / "llm.mnn").write_bytes(b"graph")
+        (path / "llm.mnn.weight").write_bytes(b"\0" * 545280)
+        (path / "tokenizer.mtok").write_bytes(b"tok")
+
+    candidate = tmp_path / "candidate"
+    live = tmp_path / "live"
+    _structural(candidate)
+    _structural(live)
+    held = evaluate_loaded_models(live, candidate)
+    assert held["produced_by_eval"] is False
+    assert held["before"] is None
+    assert held["after"] is None
+    assert held["ship"] is False
+    assert "exit_139" in held["detail"]["candidate"]
+
+    truncated = tmp_path / "truncated"
+    truncated.mkdir()
+    (truncated / "llm.mnn.weight").write_bytes(b"\0" * 545280)
     report = tmp_path / "eval.json"
-    code = main(["eval", "--candidate", str(candidate), "--report", str(report)])
+    code = main(["eval", "--candidate", str(truncated), "--live", str(live), "--report", str(report)])
     assert code == 2
     body = json.loads(report.read_text(encoding="utf-8"))
     assert body["produced_by_eval"] is False
+    assert body["reason"] == "model_unavailable"
     assert body["before"] is None
     assert body["after"] is None
     assert body["ship"] is False
-    assert "exit_139" in body["detail"]["candidate"]
+    assert body["detail"]["candidate"] == "missing_file:config.json"
