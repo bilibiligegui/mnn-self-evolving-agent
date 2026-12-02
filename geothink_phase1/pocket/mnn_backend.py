@@ -329,21 +329,34 @@ def trial_infer(path: Path, prompt: str = "1+1=") -> dict[str, Any]:
 
 
 def interpret_probe_process(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
-    """把试加载子进程的退出码收成失败原因。信号死亡不会冒充成功。"""
+    """把试加载子进程的退出码收成失败原因。信号死亡不会冒充成功。
+
+    子进程先写出一个 JSON 对象。pymnn 还会在同一条 stdout 后面追加设备信息和
+    `[MNNLLM] response:` 日志，中间不一定换行。只解析开头的 JSON，后面的日志不算失败。
+    """
     if returncode == 0:
-        text = (stdout or "").strip()
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            data = None
-        if isinstance(data, dict) and "ok" in data:
-            return {
-                "ok": bool(data.get("ok")),
-                "reason": str(data.get("reason") or ""),
-                "output": str(data.get("output") or ""),
-            }
-        return {"ok": False, "reason": "trial_output_unreadable", "output": ""}
+        data = _probe_result_json(stdout)
+        if data is None:
+            return {"ok": False, "reason": "trial_output_unreadable", "output": ""}
+        return {
+            "ok": bool(data.get("ok")),
+            "reason": str(data.get("reason") or ""),
+            "output": str(data.get("output") or ""),
+        }
     return {"ok": False, "reason": _probe_failure_reason(returncode, stderr), "output": ""}
+
+
+def _probe_result_json(stdout: str) -> dict[str, Any] | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        data, _end = json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and "ok" in data:
+        return data
+    return None
 
 
 def _probe_failure_reason(returncode: int, stderr: str) -> str:

@@ -417,6 +417,52 @@ def test_unloadable_package_is_not_published(tmp_path, monkeypatch):
     assert events_named(WEIGHTS_PRODUCED) == []
 
 
+# 实机试加载的 stdout：先是合法 JSON，pymnn 紧接着把设备信息和 MNNLLM 日志打在同一条流上。
+_CAPTURED_PROBE_STDOUT = (
+    '{"ok": true, "reason": "", "output": "1+1=2。\\n"}'
+    "The device supports: i8sdot:0, fp16:0, i8mm: 0, sve2: 0, sme2: 0, perfCores: 0\n"
+    "[MNNLLM] response: text=<|im_start|>user\n"
+    "1+1=<|im_end|>\n"
+    "<|im_start|>assistant\n"
+    ", stream=0, max_new_tokens=-1\n"
+    "[MNNLLM] response: 1+1=2。\n\n"
+)
+
+
+def test_probe_accepts_json_with_trailing_runtime_logs():
+    parsed = interpret_probe_process(0, _CAPTURED_PROBE_STDOUT, "")
+    assert parsed["ok"] is True
+    assert parsed["reason"] == ""
+    assert parsed["output"] == "1+1=2。\n"
+    pure = interpret_probe_process(0, '{"ok": true, "reason": "", "output": "2"}', "")
+    assert pure == {"ok": True, "reason": "", "output": "2"}
+    failed = interpret_probe_process(
+        0,
+        '{"ok": false, "reason": "empty_inference", "output": ""}\nThe device supports: i8mm: 0\n',
+        "",
+    )
+    assert failed["ok"] is False
+    assert failed["reason"] == "empty_inference"
+
+
+def test_probe_rejects_unreadable_stdout():
+    for stdout in (
+        "",
+        "The device supports: i8sdot:0, fp16:0\n[MNNLLM] response: 1+1=2。\n",
+        '{"ok": true',
+        "not-json",
+        "[1, 2, 3]",
+        '{"reason": "", "output": "2"}',
+    ):
+        parsed = interpret_probe_process(0, stdout, "")
+        assert parsed["ok"] is False
+        assert parsed["reason"] == "trial_output_unreadable"
+        assert parsed["output"] == ""
+    crashed = interpret_probe_process(-11, _CAPTURED_PROBE_STDOUT, "Read shape error!")
+    assert crashed["ok"] is False
+    assert "exit_139" in crashed["reason"]
+
+
 def test_sigsegv_is_a_failed_probe_and_eval_still_writes_a_report(tmp_path, monkeypatch):
     proc = subprocess.run(
         [sys.executable, "-c", "import os,signal; os.kill(os.getpid(), signal.SIGSEGV)"],
