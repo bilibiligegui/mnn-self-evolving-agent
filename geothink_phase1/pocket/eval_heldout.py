@@ -225,12 +225,13 @@ def evaluate_sample_file(path: Path, live: Runner, candidate: Runner) -> dict[st
     return evaluate_runners(live, candidate, examples_from_samples(rows))
 
 
-def _model_unavailable(detail: dict[str, str]) -> dict[str, Any]:
+def model_unavailable_report(detail: dict[str, Any] | None = None) -> dict[str, Any]:
+    """没跑成评测。before/after 保持空，不填 0 分。"""
     return {
         "produced_by_eval": False,
         "held_out": False,
         "reason": "model_unavailable",
-        "detail": detail,
+        "detail": detail or {},
         "sample_counts": {"held_out": 0, "by_metric": {name: 0 for name in METRICS}},
         "before": None,
         "after": None,
@@ -242,18 +243,26 @@ def _model_unavailable(detail: dict[str, str]) -> dict[str, Any]:
 def evaluate_loaded_models(live_dir: Path | None, candidate_dir: Path) -> dict[str, Any]:
     """用本项目的 MNN 会话评测。权重或运行时不可用时不编造分数。
 
-    试加载在子进程里进行。目录不完整或运行时收到 SIGSEGV 时写“模型不可用”，
-    不把进程一起打崩，也不填 before/after。
+    任一目录缺文件就直接返回，不调用 MNN.llm。看起来齐全时，试加载在子进程里进行。
+    子进程收到 SIGSEGV 时只记成模型不可用，不把评测进程一起打崩，也不填 before/after。
     """
-    from .mnn_backend import active_weights_path, probe_package
+    from .mnn_backend import active_weights_path, int4_package_issue, probe_package
 
     live_path = Path(live_dir) if live_dir is not None else active_weights_path()
-    probe = probe_package(candidate_dir, prompt="1+1=")
-    if not probe.get("ok"):
-        return _model_unavailable({"candidate": str(probe.get("reason") or ""), "live": ""})
+    candidate_path = Path(candidate_dir)
+    live_issue = int4_package_issue(live_path)
+    cand_issue = int4_package_issue(candidate_path)
+    if live_issue or cand_issue:
+        return model_unavailable_report({"candidate": cand_issue, "live": live_issue})
+    probe = probe_package(candidate_path, prompt="1+1=")
     live_probe = probe_package(live_path, prompt="1+1=")
-    if not live_probe.get("ok"):
-        return _model_unavailable({"candidate": "", "live": str(live_probe.get("reason") or "")})
+    if not probe.get("ok") or not live_probe.get("ok"):
+        return model_unavailable_report(
+            {
+                "candidate": str(probe.get("reason") or ""),
+                "live": str(live_probe.get("reason") or ""),
+            }
+        )
 
     def _runner(path: Path) -> Runner:
         def _run(example: dict[str, Any]) -> Any:
@@ -276,5 +285,5 @@ def evaluate_loaded_models(live_dir: Path | None, candidate_dir: Path) -> dict[s
     except RuntimeError as exc:
         message = str(exc)
         if message.startswith("native_crash"):
-            return _model_unavailable({"candidate": message, "live": ""})
+            return model_unavailable_report({"candidate": message, "live": ""})
         raise

@@ -117,12 +117,14 @@ def _try_load_locked() -> tuple[bool, str]:
         _SKIP_REASON = ""
         return True, ""
     path = active_weights_path()
-    cfg = path / "config.json"
-    if not cfg.is_file():
-        if path == weights_dir() or not weights_available():
+    issue = int4_package_issue(path)
+    if issue:
+        if issue == "directory_missing" and (path == weights_dir() or not weights_available()):
             _SKIP_REASON = real_model_skip_reason()
+        elif issue == "missing_file:config.json" and path != weights_dir():
+            _SKIP_REASON = f"当前版本目录缺少 config.json：{path / 'config.json'}"
         else:
-            _SKIP_REASON = f"当前版本目录缺少 config.json：{cfg}"
+            _SKIP_REASON = f"模型目录不可用（{issue}）：{path}"
         mark_real_weights_loaded(False)
         return False, _SKIP_REASON
     if not mnn_runtime_importable():
@@ -267,6 +269,78 @@ def reset_sessions() -> None:
     mark_real_weights_loaded(False)
 
 
+def _package_file(root: Path, relative: str) -> Path | None:
+    """包内相对路径。绝对路径和 `..` 都不交给原生库。"""
+    text = relative.strip()
+    if not text or text.startswith(("/", "\\")):
+        return None
+    parts = Path(text).parts
+    if not parts or any(part == ".." for part in parts):
+        return None
+    return root.joinpath(*parts)
+
+
+def _nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def int4_package_issue(path: Path) -> str:
+    """目录还不能交给 MNN.llm 时返回原因，否则返回空字符串。
+
+    缺 llm_config.json 这类文件时，原生 create/load 会 abort 或段错误。
+    那种信号 Python 的 try 接不住，所以要在 import MNN.llm 之前拒绝。
+    """
+    path = Path(path)
+    if not path.exists():
+        return "directory_missing"
+    if not path.is_dir():
+        return "not_a_directory"
+    config_path = path / "config.json"
+    if not _nonempty_file(config_path):
+        return "missing_file:config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "invalid_json:config.json"
+    if not isinstance(config, dict):
+        return "invalid_json:config.json"
+    llm_name = config.get("llm_config", "llm_config.json")
+    if not isinstance(llm_name, str):
+        return "bad_path:llm_config"
+    llm_path = _package_file(path, llm_name)
+    if llm_path is None:
+        return "bad_path:llm_config"
+    if not _nonempty_file(llm_path):
+        return f"missing_file:{llm_path.name}"
+    try:
+        llm_config = json.loads(llm_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "invalid_json:llm_config.json"
+    if not isinstance(llm_config, dict):
+        return "invalid_json:llm_config.json"
+    for key in ("hidden_size", "layer_nums"):
+        value = llm_config.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return f"incomplete_llm_config:{key}"
+    for key, default in (
+        ("llm_model", "llm.mnn"),
+        ("llm_weight", "llm.mnn.weight"),
+        ("tokenizer_file", "tokenizer.mtok"),
+    ):
+        raw = config.get(key, default)
+        if not isinstance(raw, str):
+            return f"bad_path:{key}"
+        target = _package_file(path, raw)
+        if target is None:
+            return f"bad_path:{key}"
+        if not _nonempty_file(target):
+            return f"missing_file:{target.name}"
+    return ""
+
+
 def _runtime_config_for(path: Path) -> Path:
     official = path / "config.json"
     data = json.loads(official.read_text(encoding="utf-8"))
@@ -283,6 +357,9 @@ def _runtime_config_for(path: Path) -> Path:
 
 
 def _open_real_session(path: Path) -> Any:
+    issue = int4_package_issue(path)
+    if issue:
+        raise RuntimeError(f"model_unavailable:{issue}")
     import MNN.llm as mllm  # type: ignore
 
     cfg = path / "config.json"
@@ -291,7 +368,11 @@ def _open_real_session(path: Path) -> Any:
     except Exception:
         cfg = path / "config.json"
     llm = mllm.create(str(cfg))
-    llm.load()
+    if llm is None:
+        raise RuntimeError("model_unavailable:create_failed")
+    loaded = llm.load()
+    if loaded is False:
+        raise RuntimeError("model_unavailable:load_failed")
     try:
         llm.set_config({
             "temperature": 0.0,
@@ -394,6 +475,15 @@ def probe_package(path: Path, prompt: str = "1+1=") -> dict[str, Any]:
     return _probe_in_subprocess(Path(path), prompt)
 
 
+def _decode_probe_text(data: bytes | str | None) -> str:
+    """MNN 日志不一定是合法 UTF-8。按字节收下再替换坏字节，避免整段结果被丢掉。"""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    return bytes(data).decode("utf-8", errors="replace")
+
+
 def _probe_in_subprocess(path: Path, prompt: str) -> dict[str, Any]:
     code = (
         "import json,sys\n"
@@ -406,13 +496,17 @@ def _probe_in_subprocess(path: Path, prompt: str) -> dict[str, Any]:
         proc = subprocess.run(
             [sys.executable, "-c", code, str(path), prompt],
             capture_output=True,
-            text=True,
+            text=False,
             timeout=600,
             check=False,
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "trial_timeout", "output": ""}
-    return interpret_probe_process(proc.returncode, proc.stdout or "", proc.stderr or "")
+    return interpret_probe_process(
+        proc.returncode,
+        _decode_probe_text(proc.stdout),
+        _decode_probe_text(proc.stderr),
+    )
 
 
 def switch_live(path: Path, version_id: str) -> dict[str, Any]:

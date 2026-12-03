@@ -47,6 +47,11 @@ def _fake_downloader(urls: list[str]):
         name = url.rsplit("/", 1)[-1]
         if name == "config.json":
             dest.write_text(OFFICIAL_CONFIG, encoding="utf-8")
+        elif name == "llm_config.json":
+            dest.write_text(
+                '{"hidden_size": 896, "layer_nums": 28, "model_type": "qwen3"}\n',
+                encoding="utf-8",
+            )
         else:
             dest.write_bytes(b"official-bytes")
 
@@ -287,7 +292,13 @@ def test_loader_failure_returns_to_cloud_path(monkeypatch, tmp_path):
     dest = tmp_path / "weights"
     dest.mkdir()
     (dest / "config.json").write_text(OFFICIAL_CONFIG, encoding="utf-8")
+    (dest / "llm_config.json").write_text(
+        '{"hidden_size": 896, "layer_nums": 28}\n',
+        encoding="utf-8",
+    )
     (dest / "llm.mnn").write_bytes(b"mnn")
+    (dest / "llm.mnn.weight").write_bytes(b"weight")
+    (dest / "tokenizer.mtok").write_bytes(b"tok")
     set_pocket_test_isolation(False)
     monkeypatch.setenv("GEOTHINK_POCKET_WEIGHTS", str(dest))
 

@@ -1,0 +1,35 @@
+# Required job. Official MNN-Pocket weights, the MNN wheel, and
+# requirements-train.txt (PyTorch, PEFT) are optional: tests skip when
+# models/ is absent. Do not cache or upload weight blobs.
+
+name: pytest
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Build libgeothink
+        env:
+          CXX: g++
+        run: cmake -S native -B native/build && cmake --build native/build
+
+      - name: Run pytest
+        run: python -m pytest
