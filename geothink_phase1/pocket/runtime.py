@@ -169,6 +169,7 @@ def try_handle_user_message(
     *,
     prior_state: dict[str, Any] | None = None,
     confirmed: bool = False,
+    allow_cloud_explanation: bool = True,
 ) -> TutorState | None:
     """若 Pocket 能在本地处理本轮（工具或追问），返回新状态；否则返回 None，由教学图继续（含 select_action）。"""
     hold = calculation_hold(student_message)
@@ -355,7 +356,7 @@ def try_handle_user_message(
 
     reply = format_tool_reply(spec, execution)
     cloud_calls = 0
-    if _needs_cloud_explanation(decision, execution):
+    if _needs_cloud_explanation(decision, execution) and allow_cloud_explanation:
         reply, cloud_calls = _explain_with_cloud(
             student_message,
             spec.name,

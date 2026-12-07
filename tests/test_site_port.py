@@ -1,4 +1,4 @@
-"""生产端口必须调用网站 RiskControl 的方法，而不是内存 SQLite 适配。"""
+"""生产端口只包住网站现有的模型 API 调用，不改写网站自己的准入和用量。"""
 
 from __future__ import annotations
 
@@ -11,20 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from geothink_phase1.generate import set_generate_override
-from geothink_phase1.graph import TutorSession
 from geothink_phase1.pocket.decide import set_pocket_override
-from geothink_phase1.site_port import (
-    REQUESTED_MAX_TOKENS,
-    SITE_DEFAULT_FEATURE,
-    PocketPlatformKey,
-    chat_feature,
-    handle_student_message,
-)
+from geothink_phase1.site_port import wrap_model_call
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_ROOT = Path(__file__).resolve().parent / "live_risk_api"
 HOUR = "过去一小时的公共 AI 用量已达上限，请稍后再试。画板与作答保存不受影响，也可在设置中使用个人 API Key。"
+TIMEOUT = "本次 AI 回复超时，请稍后重试。已接收的内容保留。"
 
 
 @pytest.fixture
@@ -41,43 +34,39 @@ def live_api():
                 del sys.modules[name]
 
 
-def _session(tmp_path) -> TutorSession:
-    return TutorSession(verify_enabled=False, log_path=tmp_path / "site.jsonl")
-
-
-def _ask(_role, _messages, version):
-    return {
-        "ok": True,
-        "content": '{"动作":"追问","题目":"未确定","给学生的说明":"请继续。"}',
-        "model": "sim",
-        "prompt_version": version,
-        "elapsed_ms": 1,
-    }
-
-
 def _risk():
     from backend.ai.risk_control import RiskControl, SiteStore
 
     return RiskControl(SiteStore())
 
 
-def test_site_port_source_does_not_import_the_sqlite_adapter():
+def test_site_port_source_only_wraps_the_existing_call():
     source = (ROOT / "geothink_phase1" / "site_port.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported: list[str] = []
+    calls: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.append(node.module)
+        elif isinstance(node, ast.Attribute):
+            calls.append(node.attr)
     assert "sqlite3" not in imported
+    assert "flask" not in imported
     assert "geothink_phase1.admission" not in imported
+    assert "geothink_phase1.graph" not in imported
     assert not any(name.endswith("admission") for name in imported)
     assert "os.environ" not in source
     assert "SqliteStore" not in source
+    assert "start_chat" not in calls
+    assert "start_provider" not in calls
+    assert "ai_usage_calls" not in source
+    assert "teacher_feature" not in source
+    assert "handle_student_message" not in source
 
 
-def test_importing_site_port_does_not_load_sqlite(tmp_path):
+def test_importing_site_port_does_not_load_sqlite():
     script = """
 import sys
 import geothink_phase1.site_port
@@ -97,255 +86,315 @@ print("isolated")
     assert "isolated" in result.stdout
 
 
-def test_feature_defaults_to_plain_until_teacher_name_is_passed():
-    assert SITE_DEFAULT_FEATURE == "plain"
-    assert chat_feature(teacher=False) == "plain"
-    assert chat_feature(teacher=True) == "plain"
-    assert chat_feature(teacher=True, teacher_feature="teacher") == "teacher"
-    assert chat_feature(feature="diagnosis", teacher=True, teacher_feature="teacher") == "diagnosis"
-
-
-def test_sqlite_risk_is_refused_before_pocket(monkeypatch, tmp_path):
-    from geothink_phase1.admission import RiskControl, SqliteStore
+def test_sqlite_lease_is_refused_before_pocket(tmp_path):
+    del tmp_path
+    from geothink_phase1.admission import Identity, RiskControl, SqliteStore, pocket_platform_key
 
     calls = {"decide": 0}
-    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
+    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1) or '{"decision":"use_cloud"}')
     risk = RiskControl(SqliteStore())
     try:
+        lease, _ = risk.start_chat(Identity(3, "student", "203.0.113.8"), pocket_platform_key(), "plain", "请计算 1+1")
         with pytest.raises(RuntimeError, match="SQLite"):
-            handle_student_message(
-                _session(tmp_path),
-                "请计算 1+1",
-                risk=risk,
-                user_id=3,
-                role="student",
-                client_ip="203.0.113.8",
-            )
+            wrap_model_call("请计算 1+1", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
     finally:
         risk.store.close()
     assert calls["decide"] == 0
 
 
-def test_rejection_returns_the_website_message_and_skips_pocket(live_api, monkeypatch, tmp_path):
+def test_missing_lease_does_not_run_pocket():
+    calls = {"decide": 0}
+    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
+    with pytest.raises(RuntimeError, match="start_chat"):
+        wrap_model_call("你好", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=None, platform_key=object())
+    assert calls["decide"] == 0
+
+
+def test_site_rejection_stays_on_the_site_and_skips_pocket(live_api, monkeypatch):
+    from backend.ai.risk_control import Identity
     from backend.errors import APIError
 
     risk = _risk()
     risk.chat_error = APIError(429, HOUR)
-    calls = {"decide": 0, "tool": 0}
-
-    def decide(_user, _ctx):
-        calls["decide"] += 1
-        risk.events.append("decide")
-        return '{"decision":"use_cloud","reason":"teach"}'
-
-    set_pocket_override(decide)
+    calls = {"decide": 0, "send": 0}
+    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
     monkeypatch.setattr(sqlite3, "connect", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("sqlite")))
-    state = handle_student_message(
-        _session(tmp_path),
-        "为什么乘两个比例？先给我一点提示。",
-        risk=risk,
-        user_id=9,
-        role="student",
-        client_ip="203.0.113.9",
-    )
-    assert state["api_error"] == HOUR
-    assert state["admission_status"] == 429
-    assert state["reply_text"] == ""
-    assert calls == {"decide": 0, "tool": 0}
+
+    def site_view(message):
+        try:
+            risk.start_chat(Identity(9, "student", "203.0.113.9"), object(), "plain", message)
+        except APIError as exc:
+            return {"error": exc.message, "status": exc.status}
+
+        def send():
+            calls["send"] += 1
+            return {"should": "not run"}
+
+        return wrap_model_call(message, send, chat_lease=None, platform_key=object())
+
+    result = site_view("为什么乘两个比例？先给我一点提示。")
+    assert result == {"error": HOUR, "status": 429}
+    assert calls == {"decide": 0, "send": 0}
     assert risk.events == ["start_chat"]
     assert risk.provider_calls == []
-    assert risk.reservations == 0
 
 
-def test_logged_in_identity_is_passed_into_start_chat(live_api, tmp_path):
-    from geothink_phase1.site_port import PocketPlatformKey as Key
+def test_personal_provider_is_refused(live_api):
+    from backend.ai.personal import PersonalProvider
+    from backend.ai.risk_control import Identity
+
+    class OllamaPilotProvider(PersonalProvider):
+        pass
 
     risk = _risk()
+    identity = Identity(1, "student", "203.0.113.4")
+    lease, _ = risk.start_chat(identity, object(), "plain", "你好")
+    calls = {"decide": 0, "send": 0}
+    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
+    pilot = OllamaPilotProvider("http://127.0.0.1:11435/v1", "geomath-v1", "")
+    with pytest.raises(RuntimeError, match="OllamaPilotProvider"):
+        wrap_model_call(
+            "你好",
+            lambda: calls.__setitem__("send", calls["send"] + 1),
+            chat_lease=lease,
+            platform_key=pilot,
+        )
+    assert calls == {"decide": 0, "send": 0}
+
+
+def test_call_tool_uses_the_site_lease_and_does_not_spend(live_api, monkeypatch):
+    from backend.ai.risk_control import Identity
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("sqlite")))
+    risk = _risk()
+    identity = Identity(42, "teacher", "2001:db8::1")
+    feature = "site-teacher-feature"
+    message = "请计算 8+9"
+    key = object()
+    lease, _ = risk.start_chat(identity, key, feature, message, 3)
+    sends = {"n": 0}
+
+    def send():
+        sends["n"] += 1
+        raise AssertionError("本地工具不应进入网站的模型 API")
+
     set_pocket_override(
         lambda *_args: (
             '{"decision":"call_tool","tool":"evaluate_expression",'
             '"arguments":{"expression":"8+9"},"present_directly":true}'
         )
     )
-    state = handle_student_message(
-        _session(tmp_path),
-        "请计算 8+9",
-        risk=risk,
-        user_id=42,
-        role="teacher",
-        client_ip="2001:db8::1",
-        teacher=True,
-        teacher_feature="teacher",
-        step=3,
-        platform_key=Key(),
+    outcome = wrap_model_call(
+        message,
+        send,
+        chat_lease=lease,
+        platform_key=key,
+        history=[{"kind": "user", "text": "上一句"}, {"kind": "ai", "text": "好的。"}],
     )
-    assert "17" in (state.get("reply_text") or "")
-    chat = risk.chat_calls[0]
-    assert chat["identity"].user_id == 42
-    assert chat["identity"].role == "teacher"
-    assert chat["identity"].ip == "2001:db8::1"
-    assert chat["feature"] == "teacher"
-    assert chat["answer"] == "请计算 8+9"
-    assert chat["step"] == 3
-    assert chat["personal"] is False
-    assert type(chat["key"]).__name__ == "PocketPlatformKey"
+    assert outcome.used_cloud is False
+    assert "17" in outcome.text
+    assert sends["n"] == 0
     assert risk.provider_calls == []
     assert risk.reservations == 0
-    assert risk.opened_calls == []
-    assert risk.settled_calls == []
-    assert not any("ai_usage_calls" in sql for sql, _params in risk.store.statements)
+    assert risk.chat_calls[0]["feature"] == feature
+    assert risk.chat_calls[0]["identity"].user_id == 42
+    assert risk.chat_calls[0]["identity"].role == "teacher"
+    assert risk.chat_calls[0]["identity"].ip == "2001:db8::1"
+    assert len(risk.chat_calls) == 1
 
 
-def test_personal_provider_subclass_is_rejected(live_api, tmp_path):
-    from backend.ai.personal import PersonalProvider
+def test_use_cloud_calls_the_sites_existing_send_with_the_real_request(live_api, monkeypatch):
+    from backend.ai import usage
+    from backend.ai.risk_control import Identity
 
-    class OllamaPilotProvider(PersonalProvider):
-        pass
-
-    risk = _risk()
-    with pytest.raises(RuntimeError, match="OllamaPilotProvider"):
-        handle_student_message(
-            _session(tmp_path),
-            "你好",
-            risk=risk,
-            user_id=1,
-            role="student",
-            client_ip="203.0.113.4",
-            platform_key=OllamaPilotProvider("http://127.0.0.1:11435/v1", "geomath-v1", ""),
-        )
-    assert risk.chat_calls == []
-    assert not isinstance(PocketPlatformKey(), PersonalProvider)
-    assert not issubclass(PocketPlatformKey, PersonalProvider)
-
-
-def test_use_cloud_calls_live_start_provider_after_the_real_prompt(live_api, monkeypatch, tmp_path):
     monkeypatch.setenv("GEOTHINK_PRICE_MISS_MICRO", "999")
     monkeypatch.setenv("GEOTHINK_PRICE_OUTPUT_MICRO", "999")
     monkeypatch.setattr(sqlite3, "connect", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("sqlite")))
-    from backend.ai import usage
-
     usage.CALLS.clear()
     risk = _risk()
     text = "为什么乘两个比例？先给我一点提示。"
-    generated = {"n": 0}
+    identity = Identity(11, "student", "203.0.113.10")
+    feature = "plain"
+    key = object()
+    lease, _ = risk.start_chat(identity, key, feature, text)
+    request = {
+        "model": "qwen-on-the-site",
+        "messages": [{"role": "user", "content": "网站已经组好的提示\n" + text}],
+        "max_tokens": 8192,
+    }
+    metadata = {
+        "id": "site-call",
+        "user_id": identity.user_id,
+        "feature": feature,
+        "model": request["model"],
+        "provider": "dashscope",
+        "system_chars": 0,
+        "history_chars": 0,
+        "context_chars": len(request["messages"][-1]["content"]),
+        "images": 0,
+        "created_at": risk.clock(),
+    }
+
+    def send():
+        risk.events.append("send")
+        from flask import Flask, g
+
+        app = Flask("site-already-in-request")
+        ctx = app.test_request_context(environ_base={"REMOTE_ADDR": identity.ip})
+        ctx.push()
+        try:
+            g.portal_user = {"id": identity.user_id, "role": identity.role}
+            provider_lease, wire = risk.start_provider(key, request, metadata)
+            with risk.store.db() as db:
+                risk.opened(db, provider_lease, metadata)
+            risk.add_reservation(provider_lease, metadata)
+            risk.settled(db, provider_lease, metadata, "ok", False, None, 0)
+            risk.apply_settlement(provider_lease, metadata, (0, 0))
+            provider_lease.close()
+            return {"wire": wire, "format": "sse"}
+        finally:
+            ctx.pop()
 
     def decide(_user, _ctx):
         risk.events.append("decide")
         return '{"decision":"use_cloud","reason":"teach"}'
 
-    def generate_override(role, messages, version):
-        from geothink_phase1.generate import _provider_wire
-
-        generated["n"] += 1
-        risk.events.append("generate")
-        wire = _provider_wire.get()
-        risk.events.append(("wire", None if wire is None else wire.get("max_tokens")))
-        assert wire is not None
-        assert text in messages[-1]["content"]
-        return _ask(role, messages, version)
-
     set_pocket_override(decide)
-    set_generate_override(generate_override)
-    state = handle_student_message(
-        _session(tmp_path),
-        text,
-        risk=risk,
-        user_id=11,
-        role="student",
-        client_ip="203.0.113.10",
-        thinking=False,
-    )
-    assert state.get("api_error") in (None, "")
-    assert generated["n"] >= 1
-    assert risk.events.index("start_chat") < risk.events.index("decide") < risk.events.index("start_provider")
-    assert risk.events.index("start_provider") < risk.events.index("generate")
-    assert len(risk.provider_calls) == generated["n"]
+    outcome = wrap_model_call(text, send, chat_lease=lease, platform_key=key)
+    assert outcome.used_cloud is True
+    assert outcome.response["format"] == "sse"
+    assert risk.events.index("start_chat") < risk.events.index("decide")
+    assert risk.events.index("decide") < risk.events.index("send") < risk.events.index("start_provider")
     call = risk.provider_calls[0]
-    assert call["body"]["max_tokens"] == REQUESTED_MAX_TOKENS
-    assert call["body"]["model"] != "pending"
-    assert call["metadata"]["model"] != "pending"
-    assert call["metadata"]["system_chars"] + call["metadata"]["context_chars"] > 0
-    assert text in call["body"]["messages"][-1]["content"]
+    assert call["body"] is request
+    assert text in request["messages"][-1]["content"]
     assert call["wire"]["max_tokens"] == 1800
-    assert "enable_thinking" not in call["wire"]
-    assert call["lease"].kind == "platform"
-    assert call["identity"].user_id == 11
+    assert call["metadata"]["feature"] == feature
+    assert call["metadata"]["model"] == "qwen-on-the-site"
     assert call["identity"].role == "student"
     assert call["identity"].ip == "203.0.113.10"
-    assert call["feature"] == "plain"
-    assert usage.CALLS
-    assert usage.CALLS[0]["rate"]["miss"] == 3
-    assert usage.CALLS[0]["rate"]["output"] == 5
-    incoming = (
-        call["metadata"]["system_chars"] + call["metadata"]["history_chars"] + call["metadata"]["context_chars"]
-    )
+    assert usage.CALLS[0]["rate"] == {"miss": 3.0, "output": 5.0, "create": 0.0}
+    incoming = metadata["context_chars"]
     assert call["lease"].cost == math.ceil(incoming * 3 + 1800 * 5)
-    assert risk.reservations == generated["n"]
-    assert len(risk.opened_calls) == generated["n"]
-    assert len(risk.settled_calls) == generated["n"]
-    assert len(risk.applied) == generated["n"]
-    sql = " ".join(item[0] for item in risk.store.statements)
-    assert "ai_usage_calls" in sql
-    assert "ai_risk_calls" in sql
-    assert "sqlite" not in sql.lower()
+    assert risk.reservations == 1
+    assert risk.opened_calls == ["site-call"]
+    assert len(risk.settled_calls) == 1
 
 
-def test_thinking_cap_and_teacher_role_come_from_live_start_provider(live_api, tmp_path):
+def test_thinking_cap_comes_from_the_sites_start_provider(live_api):
+    from backend.ai.risk_control import Identity
+
     risk = _risk()
-    set_pocket_override(lambda *_args: '{"decision":"use_cloud","reason":"teach"}')
-    set_generate_override(_ask)
-    text = "为什么乘两个比例？先给我一点提示。"
-    handle_student_message(
-        _session(tmp_path),
-        text,
-        risk=risk,
-        user_id=13,
-        role="student",
-        client_ip="198.51.100.7",
-        thinking=True,
-    )
-    assert risk.provider_calls[0]["wire"]["max_tokens"] == 3500
-    assert risk.provider_calls[0]["wire"]["enable_thinking"] is True
-    assert risk.provider_calls[0]["identity"].role == "student"
+    identity = Identity(13, "student", "198.51.100.7")
+    lease, _ = risk.start_chat(identity, object(), "plain", "为什么乘两个比例？")
+    request = {"model": "site-model", "messages": [{"role": "user", "content": "为什么乘两个比例？"}], "max_tokens": 8192, "enable_thinking": True}
+    metadata = {
+        "id": "think",
+        "user_id": 13,
+        "feature": "plain",
+        "model": "site-model",
+        "provider": "dashscope",
+        "system_chars": 4,
+        "history_chars": 0,
+        "context_chars": 8,
+        "images": 0,
+        "created_at": 1,
+    }
 
-    teacher = _risk()
-    handle_student_message(
-        _session(tmp_path),
-        text,
-        risk=teacher,
-        user_id=14,
-        role="teacher",
-        client_ip="198.51.100.8",
-        thinking=False,
-    )
-    assert teacher.provider_calls[0]["body"]["max_tokens"] == REQUESTED_MAX_TOKENS
-    assert teacher.provider_calls[0]["wire"]["max_tokens"] == REQUESTED_MAX_TOKENS
-    assert teacher.provider_calls[0]["identity"].role == "teacher"
-    assert teacher.provider_calls[0]["identity"].ip == "198.51.100.8"
+    def send():
+        from flask import Flask, g
+
+        app = Flask("site")
+        ctx = app.test_request_context(environ_base={"REMOTE_ADDR": identity.ip})
+        ctx.push()
+        try:
+            g.portal_user = {"id": 13, "role": "student"}
+            _lease, wire = risk.start_provider(object(), request, metadata)
+            return wire
+        finally:
+            ctx.pop()
+
+    set_pocket_override(lambda *_args: '{"decision":"use_cloud"}')
+    outcome = wrap_model_call("为什么乘两个比例？", send, chat_lease=lease, platform_key=object())
+    assert outcome.response["max_tokens"] == 3500
+    assert outcome.response["enable_thinking"] is True
 
 
-def test_provider_rejection_does_not_call_the_model(live_api, tmp_path):
+def test_teacher_role_is_whatever_the_site_already_put_on_the_request(live_api):
+    from backend.ai.risk_control import Identity
+
+    risk = _risk()
+    identity = Identity(14, "teacher", "198.51.100.8")
+    lease, _ = risk.start_chat(identity, object(), "plain", "为什么乘两个比例？")
+    request = {"model": "site-model", "messages": [{"role": "user", "content": "为什么乘两个比例？"}], "max_tokens": 8192}
+
+    def send():
+        from flask import Flask, g
+
+        app = Flask("site")
+        ctx = app.test_request_context(environ_base={"REMOTE_ADDR": identity.ip})
+        ctx.push()
+        try:
+            g.portal_user = {"id": 14, "role": "teacher"}
+            metadata = {
+                "id": "teacher",
+                "user_id": 14,
+                "feature": "plain",
+                "model": "site-model",
+                "provider": "dashscope",
+                "system_chars": 1,
+                "history_chars": 0,
+                "context_chars": 2,
+                "images": 0,
+                "created_at": 1,
+            }
+            _lease, wire = risk.start_provider(object(), request, metadata)
+            return wire
+        finally:
+            ctx.pop()
+
+    set_pocket_override(lambda *_args: '{"decision":"use_cloud"}')
+    outcome = wrap_model_call("为什么乘两个比例？", send, chat_lease=lease, platform_key=object())
+    assert outcome.response["max_tokens"] == 8192
+    assert risk.provider_calls[0]["identity"].role == "teacher"
+
+
+def test_expired_site_lease_raises_the_site_message_before_pocket(live_api):
+    from backend.ai.risk_control import LEASE_SECONDS, Identity, RiskControl, SiteStore
     from backend.errors import APIError
 
+    class Clock:
+        def __init__(self):
+            self.now = 1_000_000.0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+    risk = RiskControl(SiteStore(), clock=clock)
+    lease, _ = risk.start_chat(Identity(1, "student", ""), object(), "plain", "你好")
+    clock.now += LEASE_SECONDS
+    calls = {"decide": 0}
+    set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
+    with pytest.raises(APIError) as caught:
+        wrap_model_call("你好", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
+    assert caught.value.status == 504
+    assert caught.value.message == TIMEOUT
+    assert calls["decide"] == 0
+
+
+def test_clarify_is_chinese_and_does_not_call_the_model(live_api):
+    from backend.ai.risk_control import Identity
+
     risk = _risk()
-    risk.provider_error = APIError(429, HOUR)
-    generated = {"n": 0}
-    set_pocket_override(lambda *_args: '{"decision":"use_cloud","reason":"teach"}')
-
-    def generate_override(*_args, **_kwargs):
-        generated["n"] += 1
-        return _ask(*_args)
-
-    set_generate_override(generate_override)
-    state = handle_student_message(
-        _session(tmp_path),
-        "为什么乘两个比例？先给我一点提示。",
-        risk=risk,
-        user_id=15,
-        role="student",
-        client_ip="203.0.113.15",
+    lease, _ = risk.start_chat(Identity(4, "student", "203.0.113.4"), object(), "plain", "这题怎么想")
+    set_pocket_override(lambda *_args: '{"decision":"clarify","question":"请补充要计算的式子。"}')
+    outcome = wrap_model_call(
+        "这题怎么想",
+        lambda: (_ for _ in ()).throw(AssertionError("send")),
+        chat_lease=lease,
+        platform_key=object(),
     )
-    assert generated["n"] == 0
-    assert state["api_error"] == HOUR
-    assert risk.reservations == 0
-    assert risk.events.count("start_provider") == 1
+    assert outcome.used_cloud is False
+    assert outcome.text == "请补充要计算的式子。"
+    assert risk.provider_calls == []
