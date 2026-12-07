@@ -13,6 +13,13 @@ from langgraph.graph import END, START, StateGraph
 
 from hybrid_diagnosis import AREA_SKILLS, diagnose as hybrid_diagnose
 
+from .admission import (
+    AdmissionError,
+    activate_grant,
+    begin_student_turn,
+    current_grant,
+    deactivate_grant,
+)
 from .calc_tool import extract_expression, is_instruction_like, request_key, run_calculations
 from .pocket.calculation_intent import calculation_hold
 from .pocket.confirmed_calculation import calculation_after_pause
@@ -968,6 +975,11 @@ class TutorSession:
         thread_id: str | None = None,
         log_path: str | Path | None = None,
         checkpointer: MemorySaver | None = None,
+        user_id: int | None = None,
+        role: str = "student",
+        client_ip: str = "",
+        admission_feature: str = "plain",
+        thinking: bool = False,
     ) -> None:
         self.verify_enabled = verify_enabled
         self.student_id = student_id
@@ -977,6 +989,12 @@ class TutorSession:
         self.graph = build_graph(self.checkpointer)
         self._started = False
         self._pocket_state = None
+        # 网站接入时传入登录账号。未传 user_id 时，准入状态按线程隔离。
+        self.admission_user_id = user_id
+        self.role = role or "student"
+        self.client_ip = client_ip or ""
+        self.admission_feature = admission_feature or "plain"
+        self.thinking = bool(thinking)
         self._prepare_pocket()
 
     def _detach_background(self, student_message: str, state: dict[str, Any] | None) -> None:
@@ -1030,6 +1048,24 @@ class TutorSession:
             report_pocket_initialization_failure()
         return ready
 
+    def _admission_rejected(self, student_message: str, exc: AdmissionError) -> TutorState:
+        prior = None
+        if self._started:
+            try:
+                prior = self.graph.get_state({"configurable": {"thread_id": self.thread_id}}).values
+            except Exception:
+                prior = None
+        if not prior:
+            prior = getattr(self, "_pocket_state", None)
+        state = dict(prior or default_state(student_id=self.student_id, student_message=student_message))
+        state["student_message"] = student_message
+        state["reply_text"] = ""
+        state["api_error"] = exc.message
+        state["admission_status"] = exc.status
+        state["selected_action"] = None
+        state["cloud_calls_this_turn"] = 0
+        return state
+
     def run_turn(self, student_message: str) -> TutorState:
         token = _run_ctx.set(
             {
@@ -1038,57 +1074,78 @@ class TutorSession:
                 "log_path": str(self.log_path),
             }
         )
+        grant = None
+        admission_token = None
         try:
-            # 明确暂缓计算可以本地应答，即使 Pocket 初始化失败。
-            self._prepare_pocket()
             try:
-                from .pocket.runtime import persist_short_circuit, try_handle_user_message
-            except Exception:
-                pass
-            else:
-                if self._started:
-                    try:
-                        prior = self.graph.get_state(
-                            {"configurable": {"thread_id": self.thread_id}}
-                        ).values
-                    except Exception:
-                        prior = getattr(self, "_pocket_state", None)
-                else:
-                    prior = getattr(self, "_pocket_state", None)
-                prior = dict(prior or {})
-                prior.setdefault("thread_id", self.thread_id)
-                handled = try_handle_user_message(student_message, prior_state=prior)
-                if handled is not None:
-                    out = persist_short_circuit(self, handled)
-                    if isinstance(out, dict):
-                        out = dict(out)
-                        out["cloud_calls_this_turn"] = handled.get("cloud_calls_this_turn", 0)
-                    self._detach_background(student_message, out)
-                    return out
-
-            if not self._started:
-                payload: dict[str, Any] = default_state(
-                    verify_enabled=self.verify_enabled,
-                    student_id=self.student_id,
-                    student_message=student_message,
-                )
-                pending = getattr(self, "_pocket_state", None)
-                if pending and pending.get("visible_messages"):
-                    payload["visible_messages"] = list(pending.get("visible_messages") or [])
-                self._started = True
-            else:
-                payload = {
-                    "student_message": student_message,
-                    "verify_enabled": self.verify_enabled,
-                }
-            result = self.graph.invoke(
-                payload,
-                config={"configurable": {"thread_id": self.thread_id}},
-            )
-            self._detach_background(student_message, result)
-            return result  # type: ignore[return-value]
+                grant = begin_student_turn(self, student_message)
+            except AdmissionError as exc:
+                return self._admission_rejected(student_message, exc)
+            admission_token = activate_grant(grant)
+            try:
+                return self._run_admitted_turn(student_message)
+            except AdmissionError as exc:
+                return self._admission_rejected(student_message, exc)
         finally:
+            if admission_token is not None:
+                deactivate_grant(admission_token)
+            if grant is not None:
+                grant.close()
             _run_ctx.reset(token)
+
+    def _run_admitted_turn(self, student_message: str) -> TutorState:
+        # 明确暂缓计算可以本地应答，即使 Pocket 初始化失败。
+        self._prepare_pocket()
+        try:
+            from .pocket.runtime import persist_short_circuit, try_handle_user_message
+        except Exception:
+            pass
+        else:
+            if self._started:
+                try:
+                    prior = self.graph.get_state(
+                        {"configurable": {"thread_id": self.thread_id}}
+                    ).values
+                except Exception:
+                    prior = getattr(self, "_pocket_state", None)
+            else:
+                prior = getattr(self, "_pocket_state", None)
+            prior = dict(prior or {})
+            prior.setdefault("thread_id", self.thread_id)
+            handled = try_handle_user_message(student_message, prior_state=prior)
+            if handled is not None:
+                out = persist_short_circuit(self, handled)
+                if isinstance(out, dict):
+                    out = dict(out)
+                    out["cloud_calls_this_turn"] = handled.get("cloud_calls_this_turn", 0)
+                self._detach_background(student_message, out)
+                return out
+
+        grant = current_grant()
+        if grant is not None:
+            grant.preview_cloud_budget()
+
+        if not self._started:
+            payload: dict[str, Any] = default_state(
+                verify_enabled=self.verify_enabled,
+                student_id=self.student_id,
+                student_message=student_message,
+            )
+            pending = getattr(self, "_pocket_state", None)
+            if pending and pending.get("visible_messages"):
+                payload["visible_messages"] = list(pending.get("visible_messages") or [])
+            self._started = True
+        else:
+            payload = {
+                "student_message": student_message,
+                "verify_enabled": self.verify_enabled,
+            }
+        result = self.graph.invoke(
+            payload,
+            config={"configurable": {"thread_id": self.thread_id}},
+        )
+        self._detach_background(student_message, result)
+        return result  # type: ignore[return-value]
 
     def rescore_event(self, event_id: str, *, correct: bool) -> TutorState:
         """改判同一 event_id：原位替换后重算诊断，不追加新证据。"""

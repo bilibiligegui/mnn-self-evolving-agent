@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Literal
 
 import httpx
@@ -28,6 +29,16 @@ GenerateBackend = Callable[
 ]
 
 _generate_override: GenerateBackend | None = None
+_provider_wire: ContextVar[dict | None] = ContextVar("geothink_provider_wire", default=None)
+
+
+def bind_provider_wire(wire: dict | None):
+    """已准入的云端调用把 start_provider 改过的字段交回真正发出的请求。"""
+    return _provider_wire.set(wire)
+
+
+def unbind_provider_wire(token) -> None:
+    _provider_wire.reset(token)
 
 
 def set_generate_override(fn: GenerateBackend | None) -> None:
@@ -65,7 +76,21 @@ def generate(
     messages: list[ChatMessage],
     prompt_version: str,
 ) -> GenerateResult:
-    """按角色配置选择服务商和模型，发送聊天请求。日常教学路径禁止调用 Ollama。"""
+    """按角色配置选择服务商和模型，发送聊天请求。日常教学路径禁止调用 Ollama。
+
+    学生回合若已通过网站准入，云端调用会先走 start_provider（学生 token 上限和平台预留）。
+    没有准入上下文时保持原样，供尚未进入会话的单元测试使用。
+    """
+    from geothink_phase1.admission import guard_cloud_generate
+
+    return guard_cloud_generate(role, messages, prompt_version, _invoke_generate)
+
+
+def _invoke_generate(
+    role: Literal["tutor", "solver", "verifier"],
+    messages: list[ChatMessage],
+    prompt_version: str,
+) -> GenerateResult:
     if _generate_override is not None:
         result = _generate_override(role, messages, prompt_version)
         # 保证测试后端也带回复现字段
@@ -120,6 +145,16 @@ def _chat_completions(
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
     }
+    wire = _provider_wire.get()
+    if wire:
+        if wire.get("max_tokens") is not None:
+            payload["max_tokens"] = wire["max_tokens"]
+        if "enable_thinking" in wire:
+            payload["enable_thinking"] = wire["enable_thinking"]
+        if "thinking" in wire:
+            payload["thinking"] = wire["thinking"]
+        if "reasoning_effort" in wire:
+            payload["reasoning_effort"] = wire["reasoning_effort"]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
