@@ -14,6 +14,8 @@ from langgraph.graph import END, START, StateGraph
 from hybrid_diagnosis import AREA_SKILLS, diagnose as hybrid_diagnose
 
 from .calc_tool import extract_expression, is_instruction_like, request_key, run_calculations
+from .pocket.calculation_intent import calculation_hold
+from .pocket.confirmed_calculation import calculation_after_pause
 from .config import (
     API_ERROR_RETRY_MESSAGE,
     DEFAULT_LOG_PATH,
@@ -510,9 +512,18 @@ def _format_calc_results(results: list[dict[str, Any]]) -> str:
 
 def draft(state: TutorState) -> dict[str, Any]:
     _visit("draft")
+    message = state.get("student_message") or ""
+    history = list(state.get("visible_messages") or [])
+    if history and history[-1].get("role") == "student" and history[-1].get("content") == message:
+        history.pop()
+    waiting, _ = calculation_after_pause(message, history)
+    hold = calculation_hold(message) or waiting
+    solver_input = _solver_user_block(state)
+    if hold:
+        solver_input += "\n按用户本轮的意图讲解或等待确认，将计算请求留空。"
     messages = [
         {"role": "system", "content": draft_system_prompt()},
-        {"role": "user", "content": _solver_user_block(state)},
+        {"role": "user", "content": solver_input},
     ]
     traces = list(state.get("turn_trace") or [])
     started_at = now_iso()
@@ -524,6 +535,9 @@ def draft(state: TutorState) -> dict[str, Any]:
         parsed = parse_solver_output(result["content"])
     except ParseError:
         return {"api_error": API_ERROR_RETRY_MESSAGE, "turn_trace": traces, "solver_draft": None}
+
+    if hold:
+        parsed["计算请求"] = []
 
     last_content = result["content"]
     seen_keys: dict[str, dict[str, Any]] = {}
@@ -1025,14 +1039,13 @@ class TutorSession:
             }
         )
         try:
-            # Pocket 短路径：工具/追问可跳过本轮云端。初始化失败或 use_cloud 时仍走教学图（含 select_action）。
-            pocket_on = self._prepare_pocket()
-            if pocket_on:
-                try:
-                    from .pocket.runtime import persist_short_circuit, try_handle_user_message
-                except Exception:
-                    pocket_on = False
-            if pocket_on:
+            # 明确暂缓计算可以本地应答，即使 Pocket 初始化失败。
+            self._prepare_pocket()
+            try:
+                from .pocket.runtime import persist_short_circuit, try_handle_user_message
+            except Exception:
+                pass
+            else:
                 if self._started:
                     try:
                         prior = self.graph.get_state(
