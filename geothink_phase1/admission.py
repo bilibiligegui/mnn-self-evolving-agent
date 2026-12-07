@@ -1,11 +1,13 @@
-"""网站准入的本地适配。
+"""研究仓库里的内存 SQLite 准入，只给本地单测和终端试跑用。
 
-对照教学站 RiskControl：每条学生消息先做 Identity + start_chat，
-平台云端调用再走 start_provider 和用量结算。这里用内存 SQLite 复现同一套
-限额、文案和旁路规则，方便单测。它不是 Flask 应用，也不连接生产库。
+它对照教学站 RiskControl 的限额和文案，但用内存 SQLite，不连接生产库。
+生产路径在 geothink_phase1.site_port，必须调用网站进程里的 RiskControl，
+并且不能导入本模块。
 
 Pocket 始终走平台密钥。PersonalProvider 及其子类（例如 OllamaPilotProvider）
 会跳过平台额度、冻结和学生 token 上限，Pocket 不得使用这条路径。
+本文件里的 price_for 只认 GEOTHINK_PRICE_*，用来在单测里填一组假单价。
+生产计价必须用网站 backend.ai.usage.price_for。
 """
 
 from __future__ import annotations
@@ -22,13 +24,20 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import RLock
 from typing import Any, Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+from geothink_phase1.turn_context import (
+    AdmissionError,
+    activate_grant,
+    current_grant,
+    deactivate_grant,
+    install_begin,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -44,16 +53,8 @@ PERSONAL = "画板与作答保存不受影响，也可在设置中使用个人 A
 REPEAT = re.compile(r"(.{1,8}?)\1{29,}")
 SHORT_ACTIONS = frozenset(("继续", "下一步", "会了", "不会", "明白", "再提示", "更多提示", "好的"))
 
-_grant: ContextVar[ChatGrant | None] = ContextVar("geothink_admission_grant", default=None)
 _risk: RiskControl | None = None
 _clock: Callable[[], float] = time.time
-
-
-class AdmissionError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-        self.message = message
 
 
 def setting(name: str, default: int | float) -> int | float:
@@ -881,25 +882,6 @@ def begin_student_turn(session: Any, message: str) -> ChatGrant:
     )
 
 
-def activate_grant(grant: ChatGrant):
-    return _grant.set(grant)
-
-
-def deactivate_grant(token) -> None:
-    _grant.reset(token)
-
-
-def current_grant() -> ChatGrant | None:
-    return _grant.get()
-
-
-def guard_cloud_generate(role: str, messages: list[dict], prompt_version: str, invoke):
-    grant = _grant.get()
-    if grant is None:
-        return invoke(role, messages, prompt_version)
-    return grant.run_cloud(role, messages, prompt_version, invoke)
-
-
 def get_risk() -> RiskControl:
     global _risk
     if _risk is None:
@@ -916,3 +898,7 @@ def reset_admission(clock: Callable[[], float] | None = None) -> None:
             pass
         _risk = None
     _clock = time.time if clock is None else clock
+    install_begin(begin_student_turn)
+
+
+install_begin(begin_student_turn)

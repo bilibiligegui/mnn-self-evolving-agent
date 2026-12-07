@@ -18,6 +18,8 @@ from geothink_phase1.config import (  # noqa: E402
     DEFAULT_LOG_PATH,
     DEFAULT_STUDENT_ID,
 )
+# 终端试跑仍用研究仓库里的内存 SQLite 准入。网站生产路径不导入它。
+import geothink_phase1.admission  # noqa: E402,F401
 from geothink_phase1.graph import TutorSession  # noqa: E402
 
 

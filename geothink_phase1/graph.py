@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from hybrid_diagnosis import AREA_SKILLS, diagnose as hybrid_diagnose
 
-from .admission import (
+from .turn_context import (
     AdmissionError,
     activate_grant,
     begin_student_turn,
@@ -964,6 +964,27 @@ def build_graph(checkpointer: MemorySaver | None = None):
     return graph.compile(checkpointer=checkpointer)
 
 
+def run_with_grant(session: TutorSession, student_message: str, grant) -> TutorState:
+    """在已经拿到的准入租约下跑 Pocket 和教学图。生产端口和本地单测共用这一段。"""
+    token = _run_ctx.set(
+        {
+            "turn_id": new_turn_id(),
+            "thread_id": session.thread_id,
+            "log_path": str(session.log_path),
+        }
+    )
+    admission_token = activate_grant(grant)
+    try:
+        try:
+            return session._run_admitted_turn(student_message)
+        except AdmissionError as exc:
+            return session._admission_rejected(student_message, exc)
+    finally:
+        deactivate_grant(admission_token)
+        grant.close()
+        _run_ctx.reset(token)
+
+
 class TutorSession:
     """同一终端会话用 checkpointer 按 thread_id 恢复工作记忆。"""
 
@@ -1067,31 +1088,11 @@ class TutorSession:
         return state
 
     def run_turn(self, student_message: str) -> TutorState:
-        token = _run_ctx.set(
-            {
-                "turn_id": new_turn_id(),
-                "thread_id": self.thread_id,
-                "log_path": str(self.log_path),
-            }
-        )
-        grant = None
-        admission_token = None
         try:
-            try:
-                grant = begin_student_turn(self, student_message)
-            except AdmissionError as exc:
-                return self._admission_rejected(student_message, exc)
-            admission_token = activate_grant(grant)
-            try:
-                return self._run_admitted_turn(student_message)
-            except AdmissionError as exc:
-                return self._admission_rejected(student_message, exc)
-        finally:
-            if admission_token is not None:
-                deactivate_grant(admission_token)
-            if grant is not None:
-                grant.close()
-            _run_ctx.reset(token)
+            grant = begin_student_turn(self, student_message)
+        except AdmissionError as exc:
+            return self._admission_rejected(student_message, exc)
+        return run_with_grant(self, student_message, grant)
 
     def _run_admitted_turn(self, student_message: str) -> TutorState:
         # 明确暂缓计算可以本地应答，即使 Pocket 初始化失败。

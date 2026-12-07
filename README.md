@@ -81,6 +81,8 @@ pip install -r requirements.txt
 ./venv/bin/python -m pytest
 ```
 
+接到教学站时走 `geothink_phase1.site_port`，调用网站进程里的 `RiskControl` 和 MySQL。不要把 `geothink_phase1.admission` 的内存 SQLite 适配拷进线上。部署时要改的钩子写在 `deploy/ccnu-pocket.md`。
+
 工具生成、训练、评测、切换和回滚也可以单独跑。对话里的新工具仍然从 `TutorSession.run_turn` 进入后台，不从命令行绕过教学路径。
 
 ```bash
