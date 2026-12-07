@@ -11,6 +11,9 @@ from geothink_phase1.generate import generate
 from geothink_phase1.state import TutorState, default_state
 from geothink_phase1.parse import extract_json_object
 
+from .calculation_intent import calculation_hold
+from .confirmed_calculation import calculation_after_pause, resolve_confirmed_calculation
+from .current_expression import explicit_single_expression
 from .decide import PocketDecision, decide
 from .settings import pocket_logic_enabled
 from .tools import (
@@ -144,6 +147,23 @@ def _explain_with_cloud(
     return text.strip(), 1
 
 
+def _reply_without_calculation(
+    student_message: str, prior_state: dict[str, Any] | None, reply: str, reason: str,
+) -> TutorState:
+    state = dict(prior_state or default_state(student_message=student_message))
+    state.update(
+        student_message=student_message,
+        reply_text=reply,
+        api_error=None,
+        selected_action=None,
+        visible_messages=_append_visible(state, student_message, reply),
+        cloud_calls_this_turn=0,
+    )
+    state.pop("pocket_tool_results", None)
+    record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note=reason))
+    return state  # type: ignore[return-value]
+
+
 def try_handle_user_message(
     student_message: str,
     *,
@@ -151,10 +171,28 @@ def try_handle_user_message(
     confirmed: bool = False,
 ) -> TutorState | None:
     """若 Pocket 能在本地处理本轮（工具或追问），返回新状态；否则返回 None，由教学图继续（含 select_action）。"""
+    hold = calculation_hold(student_message)
+    if hold and hold != "teach":
+        reply = {
+            "defer": "好的，这轮先不计算。",
+            "await_confirmation": "等你确认要算哪个式子，我再计算。",
+            "quoted_example": "收到，先保留这段转述。",
+        }[hold]
+        return _reply_without_calculation(student_message, prior_state, reply, hold)
+
+    ctx = _context_from_state(prior_state, student_message)
+    waiting, resumed = (True, None) if hold == "teach" else calculation_after_pause(
+        student_message, ctx["visible_messages"],
+    )
+    if resumed and resumed.kind == "clarify":
+        return _reply_without_calculation(
+            student_message, prior_state, resumed.question or "", resumed.reason or "clarify",
+        )
     if not pocket_logic_enabled():
         return None
-    ctx = _context_from_state(prior_state, student_message)
-    decision = decide(student_message, ctx)
+    decision = resumed or resolve_confirmed_calculation(student_message, ctx["visible_messages"])
+    if decision is None:
+        decision = decide(student_message, ctx)
     recovered = recover_calc_expression(student_message)
     # 只补全已经是 call_tool（或缺表达式的 clarify）所漏掉的 expression。
     # 不得把 use_cloud 改写成 call_tool；parse 失败或 fallback_to_cloud 时也不得用启发式兜成本地计算。
@@ -193,6 +231,11 @@ def try_handle_user_message(
             note_cloud_demand(student_message, thread_id=thread_id)
         except Exception:
             pass
+    if waiting and decision.kind == "call_tool":
+        selected = find_tool(decision.tool)
+        if selected and selected.name in {"evaluate_expression", "calc_tool", "run_calculations"}:
+            decision = PocketDecision(kind="use_cloud", reason="calculation_not_authorized")
+
     if decision.kind == "use_cloud" or decision.fallback_to_cloud or not decision.parse_ok:
         record(
             UsageEvent(
@@ -206,15 +249,7 @@ def try_handle_user_message(
         return None
     if decision.kind == "clarify":
         reply = decision.question or "请补充计算所需的表达式或必要参数。"
-        state = dict(prior_state or default_state(student_message=student_message))
-        state["student_message"] = student_message
-        state["reply_text"] = reply
-        state["api_error"] = None
-        state["selected_action"] = None  # 不覆盖教学动作
-        state["visible_messages"] = _append_visible(state, student_message, reply)
-        state["cloud_calls_this_turn"] = 0  # type: ignore[typeddict-item]
-        record(UsageEvent(kind="pocket", role="clarify", skipped_cloud=True, ok=True, note="clarify"))
-        return state  # type: ignore[return-value]
+        return _reply_without_calculation(student_message, prior_state, reply, "clarify")
 
     # call_tool：先由 C++ 校验工具名、必填参数和权限，通过后才执行。
     spec = find_tool(decision.tool)
@@ -287,6 +322,11 @@ def try_handle_user_message(
     if err or bound is None:
         record(UsageEvent(kind="pocket", role="route", ok=False, note=f"invalid_args:{err}", skipped_cloud=False))
         return None
+
+    if spec.name in {"evaluate_expression", "calc_tool"} and not spec.side_effects and "requests" not in bound:
+        explicit = explicit_single_expression(student_message)
+        if explicit is not None:
+            bound["expression"] = explicit
 
     execution = execute_tool(spec, bound, confirmed=confirmed)
     record(
