@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from geothink_phase1.pocket.decide import set_pocket_override
-from geothink_phase1.site_port import DECIDE_TIMEOUT_S, wrap_model_call
+from geothink_phase1.site_port import wrap_model_call
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_ROOT = Path(__file__).resolve().parent / "live_risk_api"
@@ -65,6 +65,10 @@ def test_site_port_source_only_wraps_the_existing_call():
     assert "ai_usage_calls" not in source
     assert "teacher_feature" not in source
     assert "handle_student_message" not in source
+    assert "try_handle_user_message" not in source
+    assert "decide" not in calls
+    assert "DECIDE_TIMEOUT" not in source
+    assert "geothink_phase1.pocket" not in imported
 
 
 def test_importing_site_port_does_not_load_sqlite():
@@ -97,7 +101,7 @@ def test_sqlite_lease_is_refused_before_pocket(tmp_path):
     try:
         lease, _ = risk.start_chat(Identity(3, "student", "203.0.113.8"), pocket_platform_key(), "plain", "请计算 1+1")
         with pytest.raises(RuntimeError, match="SQLite"):
-            wrap_model_call("请计算 1+1", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
+            wrap_model_call(lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
     finally:
         risk.store.close()
     assert calls["decide"] == 0
@@ -107,7 +111,7 @@ def test_missing_lease_does_not_run_pocket():
     calls = {"decide": 0}
     set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
     with pytest.raises(RuntimeError, match="start_chat"):
-        wrap_model_call("你好", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=None, platform_key=object())
+        wrap_model_call(lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=None, platform_key=object())
     assert calls["decide"] == 0
 
 
@@ -131,7 +135,7 @@ def test_site_rejection_stays_on_the_site_and_skips_pocket(live_api, monkeypatch
             calls["send"] += 1
             return {"should": "not run"}
 
-        return wrap_model_call(message, send, chat_lease=None, platform_key=object())
+        return wrap_model_call(send, chat_lease=None, platform_key=object())
 
     result = site_view("为什么乘两个比例？先给我一点提示。")
     assert result == {"error": HOUR, "status": 429}
@@ -155,7 +159,6 @@ def test_personal_provider_is_refused(live_api):
     pilot = OllamaPilotProvider("http://127.0.0.1:11435/v1", "geomath-v1", "")
     with pytest.raises(RuntimeError, match="OllamaPilotProvider"):
         wrap_model_call(
-            "你好",
             lambda: calls.__setitem__("send", calls["send"] + 1),
             chat_lease=lease,
             platform_key=pilot,
@@ -163,7 +166,7 @@ def test_personal_provider_is_refused(live_api):
     assert calls == {"decide": 0, "send": 0}
 
 
-def test_call_tool_uses_the_site_lease_and_does_not_spend(live_api, monkeypatch):
+def test_call_tool_decision_still_returns_the_site_send(live_api, monkeypatch):
     from backend.ai.risk_control import Identity
 
     monkeypatch.setattr(sqlite3, "connect", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("sqlite")))
@@ -174,29 +177,27 @@ def test_call_tool_uses_the_site_lease_and_does_not_spend(live_api, monkeypatch)
     key = object()
     lease, _ = risk.start_chat(identity, key, feature, message, 3)
     sends = {"n": 0}
+    pocket = {"n": 0}
 
     def send():
         sends["n"] += 1
-        raise AssertionError("本地工具不应进入网站的模型 API")
+        return {"from": "site", "text": "网站原来的回复"}
 
-    set_pocket_override(
-        lambda *_args: (
+    def decide(*_args):
+        pocket["n"] += 1
+        return (
             '{"decision":"call_tool","tool":"evaluate_expression",'
             '"arguments":{"expression":"8+9"},"present_directly":true}'
         )
-    )
-    outcome = wrap_model_call(
-        message,
-        send,
-        chat_lease=lease,
-        platform_key=key,
-        history=[{"kind": "user", "text": "上一句"}, {"kind": "ai", "text": "好的。"}],
-    )
-    assert outcome.used_cloud is False
-    assert "17" in outcome.text
-    assert sends["n"] == 0
-    assert risk.provider_calls == []
-    assert risk.reservations == 0
+
+    set_pocket_override(decide)
+    outcome = wrap_model_call(send, chat_lease=lease, platform_key=key)
+    assert sends["n"] == 1
+    assert pocket["n"] == 0
+    assert outcome.used_cloud is True
+    assert outcome.response == {"from": "site", "text": "网站原来的回复"}
+    assert outcome.text == ""
+    assert "17" not in str(outcome.response)
     assert risk.chat_calls[0]["feature"] == feature
     assert risk.chat_calls[0]["identity"].user_id == 42
     assert risk.chat_calls[0]["identity"].role == "teacher"
@@ -261,11 +262,11 @@ def test_use_cloud_calls_the_sites_existing_send_with_the_real_request(live_api,
         return '{"decision":"use_cloud","reason":"teach"}'
 
     set_pocket_override(decide)
-    outcome = wrap_model_call(text, send, chat_lease=lease, platform_key=key)
+    outcome = wrap_model_call(send, chat_lease=lease, platform_key=key)
     assert outcome.used_cloud is True
     assert outcome.response["format"] == "sse"
-    assert risk.events.index("start_chat") < risk.events.index("decide")
-    assert risk.events.index("decide") < risk.events.index("send") < risk.events.index("start_provider")
+    assert "decide" not in risk.events
+    assert risk.events.index("start_chat") < risk.events.index("send") < risk.events.index("start_provider")
     call = risk.provider_calls[0]
     assert call["body"] is request
     assert text in request["messages"][-1]["content"]
@@ -316,7 +317,7 @@ def test_thinking_cap_comes_from_the_sites_start_provider(live_api):
             ctx.pop()
 
     set_pocket_override(lambda *_args: '{"decision":"use_cloud"}')
-    outcome = wrap_model_call("为什么乘两个比例？", send, chat_lease=lease, platform_key=object())
+    outcome = wrap_model_call(send, chat_lease=lease, platform_key=object())
     assert outcome.response["max_tokens"] == 3500
     assert outcome.response["enable_thinking"] is True
 
@@ -355,7 +356,7 @@ def test_teacher_role_is_whatever_the_site_already_put_on_the_request(live_api):
             ctx.pop()
 
     set_pocket_override(lambda *_args: '{"decision":"use_cloud"}')
-    outcome = wrap_model_call("为什么乘两个比例？", send, chat_lease=lease, platform_key=object())
+    outcome = wrap_model_call(send, chat_lease=lease, platform_key=object())
     assert outcome.response["max_tokens"] == 8192
     assert risk.provider_calls[0]["identity"].role == "teacher"
 
@@ -378,27 +379,10 @@ def test_expired_site_lease_raises_the_site_message_before_pocket(live_api):
     calls = {"decide": 0}
     set_pocket_override(lambda *_args: calls.__setitem__("decide", calls["decide"] + 1))
     with pytest.raises(APIError) as caught:
-        wrap_model_call("你好", lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
+        wrap_model_call(lambda: (_ for _ in ()).throw(AssertionError("send")), chat_lease=lease, platform_key=object())
     assert caught.value.status == 504
     assert caught.value.message == TIMEOUT
     assert calls["decide"] == 0
-
-
-def test_clarify_is_chinese_and_does_not_call_the_model(live_api):
-    from backend.ai.risk_control import Identity
-
-    risk = _risk()
-    lease, _ = risk.start_chat(Identity(4, "student", "203.0.113.4"), object(), "plain", "这题怎么想")
-    set_pocket_override(lambda *_args: '{"decision":"clarify","question":"请补充要计算的式子。"}')
-    outcome = wrap_model_call(
-        "这题怎么想",
-        lambda: (_ for _ in ()).throw(AssertionError("send")),
-        chat_lease=lease,
-        platform_key=object(),
-    )
-    assert outcome.used_cloud is False
-    assert outcome.text == "请补充要计算的式子。"
-    assert risk.provider_calls == []
 
 
 def _lease(user_id: int = 8):
@@ -410,16 +394,53 @@ def _lease(user_id: int = 8):
     return risk, lease
 
 
-def test_decide_timeout_defaults_to_300ms():
-    assert DECIDE_TIMEOUT_S == 0.3
-    assert 0.2 <= DECIDE_TIMEOUT_S <= 0.5
-
-
-def test_slow_decide_times_out_and_still_calls_send(live_api):
+def test_clarify_or_tool_still_returns_the_site_send(live_api):
     _risk_obj, lease = _lease()
     calls = {"n": 0}
+    pocket = {"n": 0}
+    site_reply = {"from": "site", "format": "sse", "text": "网站原来的回复"}
+
+    def send():
+        calls["n"] += 1
+        return site_reply
+
+    def decide(*_args):
+        pocket["n"] += 1
+        return '{"decision":"clarify","question":"请补充要计算的式子。"}'
+
+    set_pocket_override(decide)
+    clarify = wrap_model_call(send, chat_lease=lease, platform_key=object())
+    assert calls["n"] == 1
+    assert pocket["n"] == 0
+    assert clarify.used_cloud is True
+    assert clarify.response is site_reply
+    assert clarify.text == ""
+    assert "请补充" not in str(clarify.response)
+
+    tool_risk, tool_lease = _lease(9)
+    set_pocket_override(
+        lambda *_args: pocket.__setitem__("n", pocket["n"] + 1)
+        or (
+            '{"decision":"call_tool","tool":"evaluate_expression",'
+            '"arguments":{"expression":"8+9"},"present_directly":true}'
+        )
+    )
+    tool = wrap_model_call(send, chat_lease=tool_lease, platform_key=object())
+    assert calls["n"] == 2
+    assert pocket["n"] == 0
+    assert tool.used_cloud is True
+    assert tool.response is site_reply
+    assert "17" not in str(tool.response)
+    assert tool_risk.provider_calls == []
+
+
+def test_hanging_or_failing_decide_is_not_on_the_send_path(live_api, monkeypatch):
+    _risk_obj, lease = _lease()
+    calls = {"n": 0}
+    pocket = {"n": 0}
 
     def hang(_user, _ctx):
+        pocket["n"] += 1
         time.sleep(0.8)
         return '{"decision":"clarify","question":"晚了"}'
 
@@ -427,72 +448,23 @@ def test_slow_decide_times_out_and_still_calls_send(live_api):
 
     def send():
         calls["n"] += 1
-        return {"from": "site", "format": "sse"}
+        return {"from": "site"}
 
     started = time.perf_counter()
-    outcome = wrap_model_call("这题怎么想", send, chat_lease=lease, platform_key=object(), decide_timeout_s=0.05)
+    outcome = wrap_model_call(send, chat_lease=lease, platform_key=object())
     elapsed = time.perf_counter() - started
-    assert calls["n"] == 1
-    assert outcome.used_cloud is True
-    assert outcome.response == {"from": "site", "format": "sse"}
-    assert outcome.text == ""
-    assert elapsed < 0.4
-
-
-def test_fast_local_reply_skips_send(live_api):
-    _risk_obj, lease = _lease()
-    calls = {"n": 0}
-
-    def send():
-        calls["n"] += 1
-        return {"from": "site"}
-
-    set_pocket_override(lambda *_args: '{"decision":"clarify","question":"请补充要计算的式子。"}')
-    clarify = wrap_model_call(
-        "这题怎么想",
-        send,
-        chat_lease=lease,
-        platform_key=object(),
-        decide_timeout_s=DECIDE_TIMEOUT_S,
-    )
-    assert clarify.used_cloud is False
-    assert clarify.text == "请补充要计算的式子。"
-    assert calls["n"] == 0
-
-    tool_risk, tool_lease = _lease(9)
-    set_pocket_override(
-        lambda *_args: (
-            '{"decision":"call_tool","tool":"evaluate_expression",'
-            '"arguments":{"expression":"8+9"},"present_directly":true}'
-        )
-    )
-    tool = wrap_model_call(
-        "请计算 8+9",
-        send,
-        chat_lease=tool_lease,
-        platform_key=object(),
-        decide_timeout_s=DECIDE_TIMEOUT_S,
-    )
-    assert tool.used_cloud is False
-    assert "17" in tool.text
-    assert calls["n"] == 0
-    assert tool_risk.provider_calls == []
-
-
-def test_decide_exception_falls_through_to_send(live_api, monkeypatch):
-    _risk_obj, lease = _lease()
-    calls = {"n": 0}
-
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("decide failed")
-
-    monkeypatch.setattr("geothink_phase1.pocket.runtime.decide", boom)
-
-    def send():
-        calls["n"] += 1
-        return {"from": "site"}
-
-    outcome = wrap_model_call("这题怎么想", send, chat_lease=lease, platform_key=object())
+    assert pocket["n"] == 0
     assert calls["n"] == 1
     assert outcome.used_cloud is True
     assert outcome.response == {"from": "site"}
+    assert elapsed < 0.4
+
+    def boom(*_args, **_kwargs):
+        pocket["n"] += 1
+        raise RuntimeError("decide failed")
+
+    monkeypatch.setattr("geothink_phase1.pocket.runtime.decide", boom)
+    again = wrap_model_call(send, chat_lease=lease, platform_key=object())
+    assert pocket["n"] == 0
+    assert calls["n"] == 2
+    assert again.response == {"from": "site"}

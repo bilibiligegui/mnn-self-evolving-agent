@@ -1,8 +1,10 @@
 # 以后接到教学站时怎么做
 
-这次没有部署，也没有改服务器上的 `/opt/geothink`。网站现有功能保持原样。Pocket 只包住现在发模型 API 的那一步。
+这次没有部署，也没有改服务器上的 `/opt/geothink`。网站现有功能保持原样。这一层只包住现在发模型 API 的那一步。
 
-身份、`start_chat`、功能名、路由、`start_provider`、`price_for`、用量写入、SSE 或 JSON 响应，都还是网站现在的做法。不要为了 Pocket 改这些。
+身份、`start_chat`、功能名、路由、`start_provider`、`price_for`、用量写入、SSE 或 JSON 响应，都还是网站现在的做法。不要为了这一层改这些。
+
+学生看到的回复始终是原来的发送函数的返回值。Pocket 不参与这句回复：不在发送前做判断，不用本地工具或追问替换回复，也不在这条路径上等待 Pocket。同进程加载 MNN 会拖慢后面的学生回复，所以这里也不在后台启动 Pocket。
 
 ## 钩在哪里
 
@@ -12,27 +14,18 @@
 from geothink_phase1.site_port import wrap_model_call
 
 outcome = wrap_model_call(
-    answer,
     lambda: send_chat_completion(body),
     chat_lease=chat_lease,
     platform_key=key,
-    history=messages_already_in_the_view,
 )
-if outcome.used_cloud:
-    response = outcome.response
-else:
-    response = reply_with_the_existing_format(outcome.text)
+response = outcome.response
 ```
 
-`chat_lease` 是这次 `start_chat` 已经返回的租约。`key` 是这次调用本来就要用的平台密钥。`history` 是视图里已经有的记录，没有也可以不传。
+`chat_lease` 是这次 `start_chat` 已经返回的租约。`key` 是这次调用本来就要用的平台密钥。`outcome.response` 就是 `send_chat_completion` 的返回值，按网站现有格式发给学生。
 
-`start_chat` 如果拒绝了，还是走网站原来的错误响应，不会进入上面这一行，Pocket 也不会判断。
+`start_chat` 如果拒绝了，还是走网站原来的错误响应，不会进入上面这一行。
 
-本地工具或追问得到 `outcome.text` 后，用网站现有的格式发给学生。不要另做一套响应。选了云端时，`outcome.response` 就是原来发送函数的返回值。
-
-本地 decide 默认只等 300 毫秒。到点还没结束，或者判断抛错，会立刻调用原来的 `send_chat_completion`，`used_cloud` 为真。学生回复不会停在 Pocket 上。这不关闭 Pocket。
-
-密钥不要换成 `PersonalProvider` 或 `OllamaPilotProvider`。那两个会跳过平台额度、冻结和学生 token 上限，Pocket 不走那条路。
+密钥不要换成 `PersonalProvider` 或 `OllamaPilotProvider`。那两个会跳过平台额度、冻结和学生 token 上限。
 
 ## 还要靠正在运行的网站
 
