@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any
 
@@ -164,12 +165,42 @@ def _reply_without_calculation(
     return state  # type: ignore[return-value]
 
 
+_DECIDE_UNFINISHED = object()
+
+
+def _call_decide(student_message: str, ctx: dict[str, Any], timeout_s: float | None):
+    """调用 decide。给出 timeout_s 时，到点仍未返回就放弃这次结果。
+
+    研究路径不传 timeout_s，仍在当前线程里同步判断。
+    超时后的线程如果稍后才返回，结果直接丢掉，不再改写已经走云端的回复。
+    """
+    if timeout_s is None:
+        return decide(student_message, ctx)
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["decision"] = decide(student_message, ctx)
+        except Exception as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, name="pocket-decide", daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        return _DECIDE_UNFINISHED
+    if "error" in box:
+        raise box["error"]
+    return box.get("decision")
+
+
 def try_handle_user_message(
     student_message: str,
     *,
     prior_state: dict[str, Any] | None = None,
     confirmed: bool = False,
     allow_cloud_explanation: bool = True,
+    decide_timeout_s: float | None = None,
 ) -> TutorState | None:
     """若 Pocket 能在本地处理本轮（工具或追问），返回新状态；否则返回 None，由教学图继续（含 select_action）。"""
     hold = calculation_hold(student_message)
@@ -193,7 +224,12 @@ def try_handle_user_message(
         return None
     decision = resumed or resolve_confirmed_calculation(student_message, ctx["visible_messages"])
     if decision is None:
-        decision = decide(student_message, ctx)
+        try:
+            decision = _call_decide(student_message, ctx, decide_timeout_s)
+        except Exception:
+            return None
+        if decision is _DECIDE_UNFINISHED or decision is None:
+            return None
     recovered = recover_calc_expression(student_message)
     # 只补全已经是 call_tool（或缺表达式的 clarify）所漏掉的 expression。
     # 不得把 use_cloud 改写成 call_tool；parse 失败或 fallback_to_cloud 时也不得用启发式兜成本地计算。

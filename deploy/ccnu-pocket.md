@@ -30,6 +30,8 @@ else:
 
 本地工具或追问得到 `outcome.text` 后，用网站现有的格式发给学生。不要另做一套响应。选了云端时，`outcome.response` 就是原来发送函数的返回值。
 
+本地 decide 默认只等 300 毫秒。到点还没结束，或者判断抛错，会立刻调用原来的 `send_chat_completion`，`used_cloud` 为真。学生回复不会停在 Pocket 上。这不关闭 Pocket。
+
 密钥不要换成 `PersonalProvider` 或 `OllamaPilotProvider`。那两个会跳过平台额度、冻结和学生 token 上限，Pocket 不走那条路。
 
 ## 还要靠正在运行的网站

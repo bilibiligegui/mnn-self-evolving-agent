@@ -7,12 +7,19 @@
 本模块不导入 geothink_phase1.admission，不打开 SQLite，也不写用量、不改功能名。
 Pocket 使用网站这次调用本来就要用的平台密钥，不是 PersonalProvider，也不是
 OllamaPilotProvider 的子类。
+
+本地 decide 最多等 DECIDE_TIMEOUT_S（300 毫秒）。到点还没结束，或者判断抛错，
+立刻调用网站原来的 send()，并返回 used_cloud=True。这不是关闭 Pocket 的开关。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+
+
+# 只限制本地 decide。工具执行和网站自己的发送不套这个时限。
+DECIDE_TIMEOUT_S = 0.3
 
 
 @dataclass
@@ -31,6 +38,7 @@ def wrap_model_call(
     chat_lease: Any,
     platform_key: Any,
     history: list | None = None,
+    decide_timeout_s: float = DECIDE_TIMEOUT_S,
 ) -> WrappedCall:
     """包住网站当前的模型 API 调用。
 
@@ -38,12 +46,13 @@ def wrap_model_call(
     send 是网站原来的发送函数，内部继续做 start_provider、price_for、用量和 HTTP。
     platform_key 是这次调用本来就要用的密钥。
     history 是视图里已经有的历史，原样传入即可。
+    decide_timeout_s 只限制本地 decide，默认 300 毫秒。超时或判断失败时调用 send。
     """
     _require_site_lease(chat_lease)
     _assert_not_sqlite(getattr(chat_lease, "risk", None))
     _assert_platform_key(platform_key)
     chat_lease.check()
-    local = _local_reply(student_message, history)
+    local = _local_reply(student_message, history, decide_timeout_s)
     if local is not None:
         return WrappedCall(used_cloud=False, text=local)
     return WrappedCall(used_cloud=True, response=send())
@@ -76,7 +85,7 @@ def _assert_platform_key(key: Any) -> None:
         raise RuntimeError("Pocket 不能作为个人密钥提供方接入，也不能使用 OllamaPilotProvider 那种子类。")
 
 
-def _local_reply(student_message: str, history: list | None) -> str | None:
+def _local_reply(student_message: str, history: list | None, decide_timeout_s: float) -> str | None:
     from geothink_phase1.pocket.runtime import try_handle_user_message
 
     prior = {"visible_messages": _history_for_pocket(history), "thread_id": ""}
@@ -84,6 +93,7 @@ def _local_reply(student_message: str, history: list | None) -> str | None:
         student_message,
         prior_state=prior,
         allow_cloud_explanation=False,
+        decide_timeout_s=decide_timeout_s,
     )
     if handled is None:
         return None

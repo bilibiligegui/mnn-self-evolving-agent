@@ -7,12 +7,13 @@ import math
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from geothink_phase1.pocket.decide import set_pocket_override
-from geothink_phase1.site_port import wrap_model_call
+from geothink_phase1.site_port import DECIDE_TIMEOUT_S, wrap_model_call
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_ROOT = Path(__file__).resolve().parent / "live_risk_api"
@@ -398,3 +399,100 @@ def test_clarify_is_chinese_and_does_not_call_the_model(live_api):
     assert outcome.used_cloud is False
     assert outcome.text == "请补充要计算的式子。"
     assert risk.provider_calls == []
+
+
+def _lease(user_id: int = 8):
+    from backend.ai.risk_control import Identity
+
+    risk = _risk()
+    identity = Identity(user_id, "student", "203.0.113.8")
+    lease, _ = risk.start_chat(identity, object(), "plain", "这题怎么想")
+    return risk, lease
+
+
+def test_decide_timeout_defaults_to_300ms():
+    assert DECIDE_TIMEOUT_S == 0.3
+    assert 0.2 <= DECIDE_TIMEOUT_S <= 0.5
+
+
+def test_slow_decide_times_out_and_still_calls_send(live_api):
+    _risk_obj, lease = _lease()
+    calls = {"n": 0}
+
+    def hang(_user, _ctx):
+        time.sleep(0.8)
+        return '{"decision":"clarify","question":"晚了"}'
+
+    set_pocket_override(hang)
+
+    def send():
+        calls["n"] += 1
+        return {"from": "site", "format": "sse"}
+
+    started = time.perf_counter()
+    outcome = wrap_model_call("这题怎么想", send, chat_lease=lease, platform_key=object(), decide_timeout_s=0.05)
+    elapsed = time.perf_counter() - started
+    assert calls["n"] == 1
+    assert outcome.used_cloud is True
+    assert outcome.response == {"from": "site", "format": "sse"}
+    assert outcome.text == ""
+    assert elapsed < 0.4
+
+
+def test_fast_local_reply_skips_send(live_api):
+    _risk_obj, lease = _lease()
+    calls = {"n": 0}
+
+    def send():
+        calls["n"] += 1
+        return {"from": "site"}
+
+    set_pocket_override(lambda *_args: '{"decision":"clarify","question":"请补充要计算的式子。"}')
+    clarify = wrap_model_call(
+        "这题怎么想",
+        send,
+        chat_lease=lease,
+        platform_key=object(),
+        decide_timeout_s=DECIDE_TIMEOUT_S,
+    )
+    assert clarify.used_cloud is False
+    assert clarify.text == "请补充要计算的式子。"
+    assert calls["n"] == 0
+
+    tool_risk, tool_lease = _lease(9)
+    set_pocket_override(
+        lambda *_args: (
+            '{"decision":"call_tool","tool":"evaluate_expression",'
+            '"arguments":{"expression":"8+9"},"present_directly":true}'
+        )
+    )
+    tool = wrap_model_call(
+        "请计算 8+9",
+        send,
+        chat_lease=tool_lease,
+        platform_key=object(),
+        decide_timeout_s=DECIDE_TIMEOUT_S,
+    )
+    assert tool.used_cloud is False
+    assert "17" in tool.text
+    assert calls["n"] == 0
+    assert tool_risk.provider_calls == []
+
+
+def test_decide_exception_falls_through_to_send(live_api, monkeypatch):
+    _risk_obj, lease = _lease()
+    calls = {"n": 0}
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("decide failed")
+
+    monkeypatch.setattr("geothink_phase1.pocket.runtime.decide", boom)
+
+    def send():
+        calls["n"] += 1
+        return {"from": "site"}
+
+    outcome = wrap_model_call("这题怎么想", send, chat_lease=lease, platform_key=object())
+    assert calls["n"] == 1
+    assert outcome.used_cloud is True
+    assert outcome.response == {"from": "site"}
