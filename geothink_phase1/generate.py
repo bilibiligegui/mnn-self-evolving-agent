@@ -81,7 +81,7 @@ def generate(
     学生回合若已通过网站准入，云端调用会先走 start_provider（学生 token 上限和平台预留）。
     没有准入上下文时保持原样，供尚未进入会话的单元测试使用。
     """
-    from geothink_phase1.admission import guard_cloud_generate
+    from geothink_phase1.turn_context import guard_cloud_generate
 
     return guard_cloud_generate(role, messages, prompt_version, _invoke_generate)
 

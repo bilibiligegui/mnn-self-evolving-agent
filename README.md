@@ -81,6 +81,8 @@ pip install -r requirements.txt
 ./venv/bin/python -m pytest
 ```
 
+接到教学站时，用 `geothink_phase1.site_port.wrap_model_call` 包住网站现有的那一次模型 API 调用。学生回复始终是网站原来的发送结果。Pocket 不在这条回复路径上。网站自己的准入、计价、用量和响应格式保持原样。`geothink_phase1.admission` 的内存 SQLite 只留给本地单测。钩子说明在 `deploy/ccnu-pocket.md`。
+
 工具生成、训练、评测、切换和回滚也可以单独跑。对话里的新工具仍然从 `TutorSession.run_turn` 进入后台，不从命令行绕过教学路径。
 
 ```bash
